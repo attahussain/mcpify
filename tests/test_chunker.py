@@ -56,3 +56,24 @@ def test_no_text_is_dropped_and_bodies_respect_budget():
     body = "".join(c.text.split("\n", 1)[1] for c in chunks)
     assert body.count("x") == 3500 and body.count("y") == 2500
     assert all(len(c.text.split("\n", 1)[1]) <= 1000 for c in chunks)
+
+
+def test_fenced_code_comments_are_not_headings():
+    text = "## Setup\nintro\n\n```bash\n# step 1\n# step 2\nrun\n```\n\nafter"
+    chunks = chunk_document(ExtractedDoc(text=text, title="T"), doc_id="d", source_id="s", uri="u")
+    assert [c.section for c in chunks] == ["Setup"]
+    assert "# step 1" in chunks[0].text and "# step 2" in chunks[0].text
+    assert "after" in chunks[0].text
+
+
+def test_tilde_fence_and_heading_resumes_after_fence():
+    text = "## A\n~~~\n# not heading\n~~~\n## B\nbody"
+    chunks = chunk_document(ExtractedDoc(text=text, title="T"), doc_id="d", source_id="s", uri="u")
+    assert [c.section for c in chunks] == ["A", "B"]
+    assert "# not heading" in chunks[0].text
+
+
+def test_section_name_ending_in_hash_is_preserved():
+    doc = ExtractedDoc(text="## C#\nbody\n\n# F#\nmore\n\n## Closed ##\nx", title="T")
+    chunks = chunk_document(doc, doc_id="d", source_id="s", uri="u")
+    assert [c.section for c in chunks] == ["C#", "F#", "Closed"]

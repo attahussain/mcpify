@@ -6,7 +6,7 @@ import re
 
 from mcpify.models import Chunk, ExtractedDoc
 
-_HEADING = re.compile(r"^#{1,6}[ \t]+(.*?)[ \t]*#*[ \t]*$")
+_HEADING = re.compile(r"^#{1,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
 _PARAGRAPH_BREAK = re.compile(r"\n[ \t]*\n")
 
 
@@ -14,6 +14,7 @@ def _sections(text: str) -> list[tuple[str, str]]:
     """Split text into (section, body) pairs; empty bodies are dropped."""
     out: list[tuple[str, str]] = []
     section, lines = "", []
+    in_fence = False
 
     def flush() -> None:
         body = "\n".join(lines).strip()
@@ -21,7 +22,11 @@ def _sections(text: str) -> list[tuple[str, str]]:
             out.append((section, body))
 
     for line in text.splitlines():
-        m = _HEADING.match(line)
+        if line.strip().startswith(("```", "~~~")):
+            in_fence = not in_fence
+            lines.append(line)
+            continue
+        m = None if in_fence else _HEADING.match(line)
         if m:
             flush()
             section, lines = m.group(1).strip(), []
