@@ -98,3 +98,16 @@ def test_every_format_wraps_failures(content_type):
     raw = RawDoc(uri="u", title=None, payload=b"\xff\xfe\x00garbage", content_type=content_type, content_hash="h")
     with pytest.raises(ExtractionError):
         extract(raw)
+
+
+def test_extract_html_non_utf8_encoding():
+    raw = load_fixture("cp1252.html")
+    with pytest.raises(UnicodeDecodeError):
+        raw.payload.decode("utf-8")
+    assert "café" in extract(raw).text.lower()
+
+
+def test_malformed_uri_with_unknown_type_raises_extraction_error():
+    raw = RawDoc(uri="http://[bad", title=None, payload=b"abc", content_type="application/x-nope", content_hash="h")
+    with pytest.raises(ExtractionError):
+        extract(raw)

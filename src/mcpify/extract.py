@@ -54,11 +54,11 @@ def _text(payload: bytes) -> ExtractedDoc:
 def _html(payload: bytes) -> ExtractedDoc:
     import trafilatura
 
-    html = _decode(payload)
-    text = trafilatura.extract(html, favor_recall=True, include_comments=False)
+    # Pass bytes so trafilatura detects the encoding (meta charset, BOM, etc.).
+    text = trafilatura.extract(payload, favor_recall=True, include_comments=False)
     if not text:
         raise ValueError("no main content found")
-    meta = trafilatura.extract_metadata(html)
+    meta = trafilatura.extract_metadata(payload)
     return ExtractedDoc(text=text, title=(meta.title if meta else None) or None, metadata={})
 
 
@@ -145,7 +145,10 @@ def _detect_kind(raw: RawDoc) -> str | None:
 
 def extract(raw: RawDoc) -> ExtractedDoc:
     """Extract plain text from ``raw``; every failure surfaces as ExtractionError."""
-    kind = _detect_kind(raw)
+    try:
+        kind = _detect_kind(raw)
+    except ValueError as exc:  # e.g. malformed URI
+        raise ExtractionError(f"cannot determine type of {raw.uri}: {exc}") from exc
     if kind is None:
         raise ExtractionError(
             f"unsupported content type {raw.content_type!r} for {raw.uri}"

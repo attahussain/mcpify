@@ -64,6 +64,15 @@ def main() -> None:
         "<script>alert('boom');</script></article></body></html>",
         encoding="utf-8",
     )
+    (OUT / "cp1252.html").write_bytes(
+        (
+            '<html><head><meta charset="windows-1252"><title>Café</title></head>'
+            "<body><article><h1>Café notes</h1>"
+            "<p>The fictional Acme Widget team met at the café to review the "
+            "handbook, with enough words for the extractor to treat this as main "
+            "content of the page.</p></article></body></html>"
+        ).encode("cp1252")
+    )
     (OUT / "sample.pdf").write_bytes(make_pdf("PDF text sample"))
 
     doc = Document()
