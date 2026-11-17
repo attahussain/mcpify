@@ -1,0 +1,58 @@
+from mcpify.chunker import chunk_document
+from mcpify.models import ExtractedDoc
+
+
+def test_splits_on_markdown_headings():
+    doc = ExtractedDoc(text="# Title\n\n## One\nalpha\n\n## Two\nbeta", title="Title", metadata={})
+    chunks = chunk_document(doc, doc_id="d", source_id="s", uri="u")
+    assert [c.section for c in chunks] == ["One", "Two"]
+
+
+def test_each_chunk_text_is_prefixed_with_title_and_section():
+    doc = ExtractedDoc(text="## One\nalpha", title="Handbook", metadata={})
+    chunk = chunk_document(doc, doc_id="d", source_id="s", uri="u")[0]
+    assert chunk.text.startswith("Handbook — One")
+
+
+def test_oversized_section_is_split_and_positions_are_sequential():
+    doc = ExtractedDoc(text="## One\n" + ("word " * 5000), title="T", metadata={})
+    chunks = chunk_document(doc, doc_id="d", source_id="s", uri="u", max_chars=2000)
+    assert len(chunks) > 1
+    assert [c.position for c in chunks] == list(range(len(chunks)))
+
+
+def test_document_without_headings_yields_one_chunk_per_size_window():
+    doc = ExtractedDoc(text="no headings here", title="T", metadata={})
+    assert len(chunk_document(doc, doc_id="d", source_id="s", uri="u")) == 1
+
+
+def test_arabic_text_survives_chunking_unchanged():
+    body = "تقرير الصيانة اليومي للموقع"
+    doc = ExtractedDoc(text=f"## قسم\n{body}", title="تقرير", metadata={})
+    chunk = chunk_document(doc, doc_id="d", source_id="s", uri="u")[0]
+    assert body in chunk.text
+
+
+def test_none_title_and_preamble_have_no_dangling_separator():
+    doc = ExtractedDoc(text="intro text\n\n## One\nalpha", title=None)
+    chunks = chunk_document(doc, doc_id="d", source_id="s", uri="u")
+    assert [c.title for c in chunks] == ["", ""]
+    assert chunks[0].text.startswith("intro text") and "None" not in chunks[0].text
+    assert chunks[1].text.startswith("One\n")
+
+
+def test_preamble_with_title_is_prefixed_by_title_alone():
+    doc = ExtractedDoc(text="intro", title="T")
+    c = chunk_document(doc, doc_id="d", source_id="s", uri="u")[0]
+    assert c.section == "" and c.text == "T\nintro"
+
+
+def test_no_text_is_dropped_and_bodies_respect_budget():
+    para = "x" * 500
+    text = "## S\n" + "\n\n".join([para] * 7) + "\n\n" + "y" * 2500
+    chunks = chunk_document(
+        ExtractedDoc(text=text, title="A very long title " * 20), doc_id="d", source_id="s", uri="u", max_chars=1000
+    )
+    body = "".join(c.text.split("\n", 1)[1] for c in chunks)
+    assert body.count("x") == 3500 and body.count("y") == 2500
+    assert all(len(c.text.split("\n", 1)[1]) <= 1000 for c in chunks)
