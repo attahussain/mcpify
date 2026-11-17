@@ -7,7 +7,14 @@ name = "mcpify"
 version = "0.1.0"
 description = "Turn a document source into an MCP server."
 requires-python = ">=3.11"
-dependencies = ["pydantic>=2.0"]
+dependencies = [
+    "pydantic>=2.0",
+    "pypdf>=4.0",
+    "python-docx>=1.0",
+    "openpyxl>=3.1",
+    "python-pptx>=1.0",
+    "trafilatura>=1.12",
+]
 
 [project.optional-dependencies]
 dev = ["pytest"]
@@ -18,3 +25,6 @@ packages = ["src/mcpify"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+filterwarnings = [
+    "ignore:SOCKS support in urllib3:urllib3.exceptions.DependencyWarning",
+]
