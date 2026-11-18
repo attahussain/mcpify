@@ -7,12 +7,21 @@ Design notes that matter to callers:
 
 * ``upsert_chunks`` is a merge-insert on ``chunk_id``: re-indexing a document replaces rows in
   place (new text, new vector) and never duplicates them.
-* A LanceDB full-text index does not cover rows written after it was built. Every upsert
-  therefore ends by bringing the index up to date (``optimize``), so ``bm25`` always sees every
-  row written so far.
+* A LanceDB full-text index may not cover rows written after it was built. (On lancedb 0.41,
+  the version this was tested against, queries also scan unindexed rows, so results are correct
+  either way; the guard is against that behaviour changing.) Every upsert therefore ends by
+  bringing the index up to date (``optimize``), but only when it has unindexed rows, so opening
+  an already-current table, for example in a read-only serving process, writes nothing.
 * Nothing is created until the first upsert. Before that, reads return empty results.
 * Every predicate is built with LanceDB's expression API (values are bound as literals), never
-  by splicing ids into SQL text.
+  by splicing ids into SQL text. ``lancedb>=0.41`` is the tested floor; ``lancedb.expr``
+  (``col``, ``lit``, ``isin``) is newer API and untested below it.
+
+Known limitations:
+
+* Vector search is a flat scan with no ANN index: results are exact, and this is expected to
+  matter only around 100k+ chunks.
+* Every upsert adds table versions; there is no cleanup tuning.
 """
 
 from __future__ import annotations
@@ -87,6 +96,12 @@ class DocumentIndex:
             self._write(rows)
         self._ensure_fts_current()
 
+    def delete_document(self, doc_id: str) -> None:
+        """Remove every chunk of one document, e.g. before re-indexing a document that shrank."""
+        if self._table is None:
+            return
+        self._table.delete(col("doc_id") == lit(doc_id))
+
     def delete_source(self, source_id: str) -> None:
         """Remove every chunk of one source. A no-op if nothing matches."""
         if self._table is None:
@@ -108,9 +123,10 @@ class DocumentIndex:
 
     def _ensure_fts_current(self) -> None:
         """Make the full-text index cover every row in the table."""
-        if not any(info.index_type == "FTS" for info in self._table.list_indices()):
+        fts = next((i for i in self._table.list_indices() if i.index_type == "FTS"), None)
+        if fts is None:
             self._table.create_index("text", config=FTS(), replace=True)
-        else:
+        elif fts.num_unindexed_rows > 0:
             self._table.optimize()
 
     # ---- reads ----
@@ -127,7 +143,10 @@ class DocumentIndex:
             return 0
         if source_id is None:
             return int(self._table.count_rows())
-        return len(self._select(col("source_id") == lit(source_id), columns=["chunk_id"], as_chunks=False))
+        # count_rows() only accepts a SQL string, not an expression, so fetch the matching ids
+        # through the bound-literal predicate rather than splicing source_id into SQL.
+        rows = self._select(col("source_id") == lit(source_id), columns=["chunk_id"], as_chunks=False)
+        return len(rows)
 
     def bm25(
         self, query: str, limit: int, sources: list[str] | None
