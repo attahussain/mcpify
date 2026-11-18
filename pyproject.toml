@@ -16,6 +16,7 @@ dependencies = [
     "trafilatura>=1.12",
     "fastembed>=0.9",
     "onnxruntime>=1.20",
+    "lancedb>=0.41",
 ]
 
 [project.optional-dependencies]
