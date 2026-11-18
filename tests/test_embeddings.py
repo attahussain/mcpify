@@ -3,6 +3,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -45,13 +46,53 @@ def embedder(model_dir: Path) -> Embedder:
     return Embedder(Settings(embedding_model_path=model_dir).embedding_model_path)
 
 
+class NetworkGuard:
+    """Records every attempt to reach the network and makes each one fail."""
+
+    def __init__(self) -> None:
+        self.attempts: list[str] = []
+
+
+# Every way the socket module can start a connection, send to a peer, or resolve a name.
+# (name, owner): owner is "class" for socket.socket methods, "module" for socket functions.
+_GUARDED_SOCKET_CALLS = (
+    ("connect", "class"),
+    ("connect_ex", "class"),
+    ("sendto", "class"),
+    ("create_connection", "module"),
+    ("getaddrinfo", "module"),
+    ("gethostbyname", "module"),
+    ("gethostbyname_ex", "module"),
+)
+
+
+@pytest.fixture(autouse=True)
+def network_guard(monkeypatch: pytest.MonkeyPatch) -> NetworkGuard:
+    guard = NetworkGuard()
+
+    def make_blocker(name: str):
+        def blocked(*args: object, **kwargs: object) -> None:
+            guard.attempts.append(name)
+            raise OSError("network access is disabled in this test")
+
+        return blocked
+
+    for name, owner in _GUARDED_SOCKET_CALLS:
+        target = socket.socket if owner == "class" else socket
+        monkeypatch.setattr(target, name, make_blocker(name))
+    return guard
+
+
 @pytest.fixture
-def embedder_local_only(model_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Embedder:
+def embedder_local_only(
+    model_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, network_guard: NetworkGuard
+) -> Embedder:
     """A freshly loaded Embedder, built while the network is unreachable.
 
     The weights are copied to an isolated directory and every default cache location is
     redirected to an empty one, so the only place the model can come from is the explicit path.
-    Any socket connection or DNS lookup raises, so an attempted download fails loudly.
+    The autouse ``network_guard`` records and blocks every network attempt; this fixture requires
+    zero attempts both after loading and (at teardown) after whatever the test did with it.
     """
     local_model = tmp_path / "model"
     shutil.copytree(model_dir, local_model, ignore=shutil.ignore_patterns(".*"))
@@ -60,13 +101,10 @@ def embedder_local_only(model_dir: Path, tmp_path: Path, monkeypatch: pytest.Mon
     for var in ("HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "FASTEMBED_CACHE_PATH"):
         monkeypatch.setenv(var, str(empty_cache))
 
-    def _no_network(*args: object, **kwargs: object) -> None:
-        raise OSError("network access is disabled in this test")
-
-    monkeypatch.setattr(socket.socket, "connect", _no_network)
-    monkeypatch.setattr(socket, "create_connection", _no_network)
-    monkeypatch.setattr(socket, "getaddrinfo", _no_network)
-    return Embedder(Settings(embedding_model_path=local_model).embedding_model_path)
+    loaded = Embedder(Settings(embedding_model_path=local_model).embedding_model_path)
+    assert network_guard.attempts == [], "loading the model attempted network access"
+    yield loaded
+    assert network_guard.attempts == [], "using the model attempted network access"
 
 
 def test_embedding_dimension_matches_declared(embedder):
@@ -122,9 +160,65 @@ def test_incomplete_model_directory_raises_instead_of_downloading(tmp_path):
         Embedder(tmp_path)
 
 
-def test_network_guard_in_fixture_actually_blocks_connections(embedder_local_only):
-    with pytest.raises(OSError, match="network access is disabled"):
-        socket.create_connection(("example.com", 443), timeout=1)
+def test_local_load_and_embedding_make_zero_network_attempts(embedder_local_only, network_guard):
+    embedder_local_only.embed_texts(["alpha", "beta"])
+    embedder_local_only.embed_query("x")
+    assert network_guard.attempts == []
+
+
+@pytest.mark.filterwarnings("ignore:Cannot enable progress bars:UserWarning")
+def test_negative_control_loading_by_name_does_attempt_the_network(
+    tmp_path, monkeypatch, network_guard
+):
+    """Proves the guard would catch fastembed's real download path.
+
+    With offline mode undone (env vars and the huggingface_hub constant, which was frozen to True
+    when mcpify.embeddings was imported) and an empty cache, loading the model *by name* must try
+    to reach Hugging Face. If this stops failing, the zero-attempt assertions above prove nothing.
+    """
+    import huggingface_hub.constants as hf_constants
+    from fastembed import TextEmbedding
+
+    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "0")
+    monkeypatch.setattr(hf_constants, "HF_HUB_OFFLINE", False)
+    monkeypatch.setattr(time, "sleep", lambda seconds: None)  # skip fastembed's retry backoff
+
+    with pytest.raises(Exception):
+        TextEmbedding("BAAI/bge-small-en-v1.5", cache_dir=str(tmp_path / "fastembed"), local_files_only=False)
+    assert network_guard.attempts, "download path made no network attempt; the guard is not effective"
+
+
+@pytest.mark.parametrize(
+    "name,owner",
+    [
+        ("connect", "class"),
+        ("connect_ex", "class"),
+        ("sendto", "class"),
+        ("create_connection", "module"),
+        ("getaddrinfo", "module"),
+        ("gethostbyname", "module"),
+        ("gethostbyname_ex", "module"),
+    ],
+)
+def test_guard_records_and_blocks_each_socket_entry_point(network_guard, name, owner):
+    target = socket.socket() if owner == "class" else socket
+    args = {
+        "connect": (("127.0.0.1", 9),),
+        "connect_ex": (("127.0.0.1", 9),),
+        "sendto": (b"x", ("127.0.0.1", 9)),
+        "create_connection": (("example.com", 443),),
+        "getaddrinfo": ("example.com", 443),
+        "gethostbyname": ("example.com",),
+        "gethostbyname_ex": ("example.com",),
+    }[name]
+    try:
+        with pytest.raises(OSError, match="network access is disabled"):
+            getattr(target, name)(*args)
+    finally:
+        if owner == "class":
+            target.close()
+    assert network_guard.attempts == [name]
 
 
 def test_importing_embeddings_forces_offline_mode_in_a_fresh_process():
