@@ -10,7 +10,7 @@ import pytest
 from mcpify.config import Settings
 from mcpify.index import DocumentIndex
 from mcpify.models import Chunk
-from mcpify.retriever import Retriever, fuse
+from mcpify.retriever import _SNIPPET_LEAD, _SNIPPET_WIDTH, Retriever, fuse, snippet
 
 APRIL_URI = "file:///reports/mr-2026-04.md"
 MARCH_URI = "file:///reports/mr-2026-03.md"
@@ -235,6 +235,13 @@ def indexed_corpus(index):
 def indexed_corpus_arabic(index):
     index.upsert_chunks(ARABIC_CORPUS)
     return ARABIC_CORPUS
+
+
+@pytest.fixture
+def indexed_corpus_mixed(index):
+    """English and Arabic in one index, so an Arabic query has English competition."""
+    index.upsert_chunks([*CORPUS, *ARABIC_CORPUS])
+    return [*CORPUS, *ARABIC_CORPUS]
 
 
 # ---- the six tests from the task brief ----
@@ -464,3 +471,105 @@ def test_arabic_snippet_is_readable(retriever, indexed_corpus_arabic):
     assert "الحرارة" in hit.snippet
     assert "�" not in hit.snippet
     assert hit.snippet.strip("… ") in " ".join(indexed_corpus_text(hit.chunk_id).split())
+
+
+# ---- Arabic survives the keyword path, not just the flat vector scan ----
+# Vector search has no score threshold, so on an Arabic-only index every query returns every
+# chunk and proves nothing. These two tests are the discriminating form.
+
+
+def test_arabic_survives_bm25_tokenization(index, indexed_corpus_arabic):
+    hits = index.bm25("تقرير الصيانة", limit=10, sources=None)
+    assert hits
+    top, _ = hits[0]
+    assert (top.uri, top.section) == (ARABIC_URI, "ملخص")
+
+
+def test_arabic_query_outranks_english_on_a_mixed_index(retriever, indexed_corpus_mixed):
+    hits = retriever.search("تقرير الصيانة")
+    # The index really does hold English chunks that could have won: without this, an
+    # Arabic-only index would satisfy the assertion below for any query at all.
+    assert any(h.uri != ARABIC_URI for h in hits)
+    assert hits[0].uri == ARABIC_URI
+
+
+# ---- snippet windowing, as a pure function ----
+
+_FILLER = "lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor "
+
+
+def _planted(length, placements):
+    """Filler text of ``length`` characters with each term planted at an exact offset."""
+    chars = list((_FILLER * 40)[:length])
+    for position, term in placements:
+        chars[position - 1] = " "
+        chars[position : position + len(term)] = term
+        chars[position + len(term)] = " "
+    return "".join(chars)
+
+
+# One lone match, then two matches close together far from it.
+CLUSTER_TEXT = _planted(600, [(100, "zebra"), (305, "yankee"), (330, "xray")])
+
+# A fictional Japanese maintenance report: no spaces anywhere, identifier deep in the text.
+JAPANESE_TEXT = (
+    "北門整備工場の月次点検報告書である。四月の整備期間中に十四件の予定作業を完了し、"
+    "資産台帳に三件の新規不具合を記録した。"
+    "記載されている設備番号、作業指示番号、点検参照番号はすべて架空のものであり、"
+    "検索機能の試験のためだけに用意されたものである。"
+    "足場の組立および解体は有資格者の立会いのもとで行い、点検票への署名を各勤務の開始前に完了させること。"
+    "照明設備の調査では東側運搬路の十一箇所が基準照度を下回っていたため、"
+    "夜間の作業時間帯に交換を行う予定である。"
+    "消火器は六十二本すべてについて重量と圧力を確認し、腐食が進んだ四本を廃棄した。"
+    "点検番号INS-2048、北側クレーンのブーム下部の溶接部に亀裂が確認されたため、"
+    "当該クレーンは同日中に使用停止とした。"
+    "構造物請負業者による再溶接と再試験が完了するまで、"
+    "北側区画から二トンを超える吊り上げ作業を計画してはならない。"
+    "予備部品の在庫は十二箇月の使用実績に照らして見直し、"
+    "移送ポンプの軸封キットを二組から五組に増やした。"
+    "食堂は十一時三十分から十四時まで温かい食事を提供し、夜間勤務の職員には弁当を用意する。"
+)
+
+
+def _body(text):
+    return text.strip("… ")
+
+
+def test_snippet_anchors_on_the_densest_cluster_of_the_window_it_emits():
+    lone = CLUSTER_TEXT.index("zebra")
+    first = CLUSTER_TEXT.index("yankee")
+    second = CLUSTER_TEXT.index("xray")
+    # The pair falls inside a window measured from the lone match, but outside the window
+    # actually emitted for it -- the two must be scored the same way or the anchor is wrong.
+    assert first >= lone + _SNIPPET_WIDTH - _SNIPPET_LEAD
+    assert second < lone + _SNIPPET_WIDTH
+
+    got = snippet(CLUSTER_TEXT, "zebra yankee xray")
+    assert "yankee" in got and "xray" in got
+
+
+@pytest.mark.parametrize(
+    ("text", "query"),
+    [
+        (CLUSTER_TEXT, "zebra yankee xray"),
+        (CLUSTER_TEXT, "nothing matches here"),
+        (JAPANESE_TEXT, "INS-2048"),
+        (JAPANESE_TEXT, "該当なし"),
+    ],
+)
+def test_snippet_never_exceeds_the_window_width(text, query):
+    assert len(_body(snippet(text, query))) <= _SNIPPET_WIDTH
+
+
+def test_space_free_script_snippet_is_bounded_and_anchored_on_the_match():
+    assert " " not in JAPANESE_TEXT  # no word boundaries to back up to
+    got = snippet(JAPANESE_TEXT, "INS-2048")
+    assert "INS-2048" in got
+    assert len(_body(got)) <= _SNIPPET_WIDTH
+    assert not JAPANESE_TEXT.startswith(_body(got)[:40])  # not collapsed onto the opening
+
+
+def test_every_corpus_snippet_respects_the_width_bound(retriever, indexed_corpus):
+    for query in ("report", "INS-1007", "thirty-eight degrees Celsius", "gearbox warranty"):
+        for hit in retriever.search(query):
+            assert len(_body(hit.snippet)) <= _SNIPPET_WIDTH

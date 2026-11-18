@@ -141,15 +141,17 @@ def snippet(text: str, query: str, width: int = _SNIPPET_WIDTH) -> str:
     it falls back to the opening of the chunk.
 
     Whitespace is collapsed, the window is trimmed to whole words and elided with a horizontal
-    ellipsis on any side that was cut. Everything operates on ``str``, so no character is ever
-    split in half and non-Latin scripts come out readable. A chunk that already fits inside
-    ``width`` is returned whole.
+    ellipsis on any side that was cut. The text of the window is never longer than ``width``;
+    the ellipsis markers add at most four characters on top. Everything operates on ``str``, so
+    no character is ever split in half and non-Latin scripts come out readable -- including
+    scripts written without spaces, where there is no word boundary to trim to and the window is
+    cut at ``width`` exactly. A chunk that already fits inside ``width`` is returned whole.
     """
     collapsed = " ".join(text.split())
     if len(collapsed) <= width:
         return collapsed
     spans = _match_spans(collapsed, query)
-    anchor = _best_anchor(spans, width) if spans else 0
+    anchor = _best_anchor(spans, width, _SNIPPET_LEAD) if spans else 0
     return _window(collapsed, max(0, anchor - _SNIPPET_LEAD), width)
 
 
@@ -166,24 +168,33 @@ def _match_spans(text: str, query: str) -> list[tuple[int, str]]:
     return [(m.start(), m.group().casefold()) for m in pattern.finditer(text)]
 
 
-def _best_anchor(spans: list[tuple[int, str]], width: int) -> int:
-    """The match position whose following ``width`` characters cover the most distinct terms."""
+def _best_anchor(spans: list[tuple[int, str]], width: int, lead: int) -> int:
+    """The match position whose *emitted* window covers the most distinct terms.
+
+    Scored over ``[position - lead, position - lead + width)`` -- the window ``_window`` will
+    actually produce -- and not over ``[position, position + width)``, which would credit an
+    anchor with terms that are then cut off the end of the snippet.
+    """
     best_position, best_count = spans[0][0], -1
-    for index, (position, _) in enumerate(spans):
-        covered = {term for p, term in spans[index:] if p < position + width}
+    for position, _ in spans:
+        window_start = max(0, position - lead)
+        covered = {term for p, term in spans if window_start <= p < window_start + width}
         if len(covered) > best_count:
             best_position, best_count = position, len(covered)
     return best_position
 
 
 def _window(text: str, start: int, width: int) -> str:
-    """``width`` characters of ``text`` from ``start``, trimmed to whole words and elided."""
-    end = start + width
-    if end >= len(text):
-        start, end = max(0, len(text) - width), len(text)
-    if start > 0:  # back up to a word boundary rather than cutting the word before it
-        space = text.rfind(" ", 0, start)
-        start = 0 if space == -1 else space + 1
+    """At most ``width`` characters of ``text`` from ``start``, word-trimmed and elided."""
+    start = min(start, max(0, len(text) - width))  # prefer a full-width window near the end
+    if start > 0:
+        # Back up to a word boundary rather than cutting the word before it -- but only a short
+        # way. A script written without spaces (Chinese, Japanese, Thai) offers no boundary to
+        # find, and searching back to the front of the text would drag the window off the match.
+        space = text.rfind(" ", max(0, start - _SNIPPET_LEAD), start)
+        if space != -1:
+            start = space + 1
+    end = min(start + width, len(text))  # hard bound: the body is never wider than ``width``
     if end < len(text):
         space = text.rfind(" ", start, end)
         if space > start:
