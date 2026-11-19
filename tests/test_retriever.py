@@ -338,7 +338,9 @@ def test_fuse_does_not_mutate_its_input():
 
 def test_identifier_query_is_ranked_by_the_keyword_side(retriever, index, indexed_corpus):
     # Vector search is a flat scan, so it returns the identifier's chunk too -- but second,
-    # behind an unrelated one. BM25 is what puts it first, and fusion keeps it there.
+    # behind an unrelated one. BM25 is what puts it first. Task 7 changed how it is kept there:
+    # "INS-1007" is an identifier query, so the keyword ranking now leads outright rather than
+    # being fused. The assertion holds either way; only the mechanism behind it moved.
     vector_top, _ = index.vector("INS-1007", limit=10, sources=None)[0]
     top = retriever.search("INS-1007")[0]
     assert (top.uri, top.section) == (APRIL_URI, "Findings")

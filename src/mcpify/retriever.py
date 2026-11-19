@@ -7,10 +7,16 @@ rankings are combined with reciprocal rank fusion (RRF), which needs only each m
 *rank* -- BM25 relevance and cosine similarity are on different scales and must never be
 added or compared directly.
 
+Fusion is the wrong answer for one kind of query. When the query is an identifier, the
+keyword side has found the thing itself and the vector side is ranking near-duplicates it
+cannot tell apart; letting that noise vote can push the exact match down. Such queries
+(see ``looks_like_identifier``) are therefore ranked lexical-first: the BM25 order leads and
+the vector results are appended below it rather than fused into it.
+
 Design notes that matter to callers:
 
 * ``fuse`` is pure: lists of chunk ids in, a fused list of chunk ids out. It touches no
-  index and no I/O, so it can be tested and reused (Task 7's lexical-first ranking) on its own.
+  index and no I/O, so it can be tested and reused on its own.
 * A chunk found by only one method is kept, ranked below anything both methods found. Dropping
   single-method hits would throw away exactly the results hybrid retrieval exists to deliver.
 * Ties break by first appearance across the input lists, scanning lists in order and each list
@@ -50,6 +56,17 @@ _ELLIPSIS = "…"
 # mis-handle every other script.
 _TERM = re.compile(r"\w{2,}")
 
+# What an identifier looks like, in three alternatives. ``[^\W\d_]`` is "a letter in any
+# script", so this reads the same for a Cyrillic or Greek reference as for a Latin one.
+_IDENTIFIER = re.compile(
+    r"""
+      (?<!\w)(?=\w*[^\W\d_])(?=\w*\d)\w+(?!\w)   # letters and digits in one token: INS1007, v2
+    | \d{4,}                                     # a run of four or more digits: 03300
+    | (?<!\w)[^\W\d_]+-\d+(?!\w)                 # letters, hyphen, digits: TC-2, INS-1007
+    """,
+    re.VERBOSE,
+)
+
 
 def rrf_scores(ranked_lists: list[list[str]], k: int = RRF_K) -> dict[str, float]:
     """Reciprocal rank fusion scores: ``sum(1 / (k + rank))`` over the lists that contain an id.
@@ -84,8 +101,39 @@ def _ranked(scores: dict[str, float]) -> list[str]:
     return sorted(scores, key=lambda chunk_id: -scores[chunk_id])
 
 
+def looks_like_identifier(query: str) -> bool:
+    """Whether ``query`` contains something that reads as an identifier rather than prose.
+
+    An identifier is a token that mixes letters and digits (``INS1007``, ``v2``), a run of four
+    or more digits (``03300``), or letters and digits joined by a hyphen (``TC-2``). Digits
+    before letters (``2-week``) are a quantity, not a reference, and do not count; nor do short
+    digit runs, which are counts ("bay 5", "19.99").
+
+    A deliberate consequence of the four-digit rule: a bare year makes a query identifier-like,
+    so "2026 safety review" takes the lexical-first path. Carving years out would cost the
+    genuine case ("spec 1007") more than it saves, and the penalty for a false positive is
+    bounded -- lexical-first demotes the vector ranking, it never discards it.
+    """
+    return _IDENTIFIER.search(query) is not None
+
+
+def _lexical_first_scores(
+    lexical: list[str], semantic: list[str], k: int = RRF_K
+) -> dict[str, float]:
+    """RRF scores for one ranking: the keyword order, then whatever only vectors found.
+
+    Scored as a single list, so the scores stay on the same ``1 / (k + rank)`` scale as
+    ``fuse`` -- callers compare ``SearchHit.score`` across both ranking paths -- while the
+    order is the keyword ranking's, not a fused one. ``rrf_scores`` counts a repeat within one
+    list once, at its best rank, which is what keeps a chunk both methods found from appearing
+    twice: it is scored at its keyword position and ignored where the vector list repeats it.
+    """
+    return rrf_scores([[*lexical, *semantic]], k)
+
+
 class Retriever:
-    """Searches a :class:`DocumentIndex` with BM25 and vectors at once, fusing the two."""
+    """Searches a :class:`DocumentIndex` with BM25 and vectors at once, fusing the two -- or,
+    for an identifier query, leading with the keyword ranking."""
 
     def __init__(self, index: DocumentIndex) -> None:
         self._index = index
@@ -93,12 +141,16 @@ class Retriever:
     def search(
         self, query: str, sources: list[str] | None = None, limit: int = 10
     ) -> list[SearchHit]:
-        """Return up to ``limit`` hits, best first, from both search methods fused with RRF.
+        """Return up to ``limit`` hits, best first, from both search methods.
+
+        Both methods run on every query. An ordinary query fuses the two rankings with RRF; an
+        identifier query (``looks_like_identifier``) is ranked lexical-first instead, keeping
+        the keyword order and appending what only the vector side found.
 
         ``sources``: ``None`` searches everything, a list restricts to those source ids, and an
-        empty list matches nothing. ``SearchHit.score`` is the fused RRF score -- not a BM25
-        score and not a cosine similarity, which are not comparable with each other -- so it
-        ranks hits within one result list and means nothing across queries.
+        empty list matches nothing. ``SearchHit.score`` is an RRF score on either path -- never
+        a BM25 score and never a cosine similarity, which are not comparable with each other --
+        so it ranks hits within one result list and means nothing across queries.
 
         An empty or whitespace-only query, a non-positive ``limit`` and an index with nothing in
         it all return an empty list.
@@ -108,10 +160,15 @@ class Retriever:
         candidates = max(limit * _OVERFETCH, _MIN_CANDIDATES)
         lexical = self._index.bm25(query, limit=candidates, sources=sources)
         semantic = self._index.vector(query, limit=candidates, sources=sources)
-        # Keyword first: that is the list a tie resolves towards.
         chunks: dict[str, Chunk] = {c.chunk_id: c for c, _ in (*lexical, *semantic)}
-        scores = rrf_scores(
-            [[c.chunk_id for c, _ in lexical], [c.chunk_id for c, _ in semantic]], RRF_K
+        lexical_ids = [c.chunk_id for c, _ in lexical]
+        semantic_ids = [c.chunk_id for c, _ in semantic]
+        # Keyword list first on both paths: it leads outright on one, and on the other it is
+        # the list a tie resolves towards.
+        scores = (
+            _lexical_first_scores(lexical_ids, semantic_ids, RRF_K)
+            if looks_like_identifier(query)
+            else rrf_scores([lexical_ids, semantic_ids], RRF_K)
         )
         return [
             _hit(chunks[chunk_id], query, scores[chunk_id])
