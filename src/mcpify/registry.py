@@ -1,8 +1,12 @@
-"""mcpify's record of the sources it serves, in a SQLite table.
+"""mcpify's record of the sources it serves, in a SQLite database.
 
-One table, ``sources``, one row per configured source, keyed on a generated UUID hex string.
-``config`` is whatever the source's connector needs, stored as JSON because its shape is the
-connector's business and not the registry's.
+Two tables. ``sources`` holds one row per configured source, keyed on a generated UUID hex
+string; ``config`` is whatever the source's connector needs, stored as JSON because its shape
+is the connector's business and not the registry's. ``documents`` holds one row per document
+the ingest pipeline has indexed, keyed on ``(source_id, uri)``, recording the content hash of
+the revision that was indexed -- which is what lets a refresh skip a document that has not
+changed. The hash lives here because a chunk record's fields are fixed and do not include
+one, and because this is the only store mcpify writes to.
 
 This is the only thing in the product that is written rather than read: a source itself is
 never modified. The state here is mcpify's own.
@@ -10,7 +14,8 @@ never modified. The state here is mcpify's own.
 Design notes that matter to callers:
 
 * The schema is created with ``IF NOT EXISTS`` on every open, so opening an existing registry
-  is a no-op -- no migration step, no duplicated rows, no failure.
+  is a no-op -- no migration step, no duplicated rows, no failure. A registry file written
+  before ``documents`` existed gains the table on the next open and keeps its rows.
 * Each call opens its own short-lived connection. That costs a file open per call, which is
   nothing against a table of this size, and buys two things worth more: a ``Registry`` can be
   shared across threads without the thread affinity a long-lived ``sqlite3`` connection
@@ -63,19 +68,33 @@ _COLUMNS = (
     "chunk_count",
 )
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS sources (
-    id              TEXT PRIMARY KEY,
-    name            TEXT NOT NULL,
-    type            TEXT NOT NULL,
-    config          TEXT NOT NULL,
-    status          TEXT NOT NULL,
-    last_refresh_at TEXT,
-    last_error      TEXT,
-    doc_count       INTEGER NOT NULL DEFAULT 0,
-    chunk_count     INTEGER NOT NULL DEFAULT 0
+_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS sources (
+        id              TEXT PRIMARY KEY,
+        name            TEXT NOT NULL,
+        type            TEXT NOT NULL,
+        config          TEXT NOT NULL,
+        status          TEXT NOT NULL,
+        last_refresh_at TEXT,
+        last_error      TEXT,
+        doc_count       INTEGER NOT NULL DEFAULT 0,
+        chunk_count     INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    # One row per indexed document. The primary key is the pair, so re-indexing a document
+    # replaces its row rather than adding one, and ``uri`` is the source's own identifier for
+    # the document -- the same string that ends up on every one of its chunks.
+    """
+    CREATE TABLE IF NOT EXISTS documents (
+        source_id    TEXT NOT NULL,
+        uri          TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        indexed_at   TEXT NOT NULL,
+        PRIMARY KEY (source_id, uri)
+    )
+    """,
 )
-"""
 
 
 class Registry:
@@ -85,7 +104,8 @@ class Registry:
         self._path = Path(db_path)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
-            conn.execute(_SCHEMA)
+            for statement in _SCHEMA:
+                conn.execute(statement)
 
     @classmethod
     def from_settings(cls, settings: Settings) -> Registry:
@@ -105,13 +125,16 @@ class Registry:
         return source
 
     def remove(self, source_id: str) -> None:
-        """Forget a source. Removing one that is not there is a no-op.
+        """Forget a source, and with it the record of which of its documents were indexed.
 
-        This deletes the registry row only. The source's chunks live in the index and are
-        removed through ``DocumentIndex.delete_source``; nothing is ever deleted from the
-        source itself.
+        Removing one that is not there is a no-op. The source's chunks live in the index and
+        are removed through ``DocumentIndex.delete_source``; nothing is ever deleted from the
+        source itself. The ``documents`` rows go with the source because they only mean
+        anything alongside its chunks: leaving them would make a later source over the same
+        folder skip every document as already indexed while the index held none of them.
         """
         with self._connect() as conn:
+            conn.execute("DELETE FROM documents WHERE source_id = ?", (source_id,))
             conn.execute("DELETE FROM sources WHERE id = ?", (source_id,))
 
     def set_status(self, source_id: str, status: str, *, error: str | None = None) -> None:
@@ -132,6 +155,27 @@ class Registry:
         """Record that a source has just been refreshed, as of now, in UTC."""
         self._update("last_refresh_at = ?", (datetime.now(UTC).isoformat(),), source_id)
 
+    def record_indexed(self, source_id: str, uri: str, content_hash: str) -> None:
+        """Record that one document, at this content hash, is now in the index.
+
+        Called *after* the document's chunks have been written, never before: a row written
+        first and a crash second would mark a document indexed that is not in the index, and
+        every later refresh would skip it. In the other order a crash merely loses the row,
+        and the next refresh indexes the document again.
+
+        Re-recording the same document replaces its hash, so a document that has been edited
+        several times holds one row, not a history. Nothing checks that ``source_id`` names a
+        live source: the only caller has just read it, and ``remove`` clears these rows.
+        """
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO documents (source_id, uri, content_hash, indexed_at)"
+                " VALUES (?, ?, ?, ?)"
+                " ON CONFLICT(source_id, uri) DO UPDATE SET"
+                " content_hash = excluded.content_hash, indexed_at = excluded.indexed_at",
+                (source_id, uri, content_hash, datetime.now(UTC).isoformat()),
+            )
+
     # ---- reads ----
 
     def get(self, source_id: str) -> Source | None:
@@ -146,6 +190,27 @@ class Registry:
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM sources ORDER BY name, id").fetchall()
         return [_to_source(row) for row in rows]
+
+    def indexed_hash(self, source_id: str, uri: str) -> str | None:
+        """The content hash this document was last indexed at, or ``None`` if it never was.
+
+        ``None`` is the answer a refresh acts on: an unrecorded document is indexed, and so is
+        one whose stored hash differs from what the connector just read.
+        """
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT content_hash FROM documents WHERE source_id = ? AND uri = ?",
+                (source_id, uri),
+            ).fetchone()
+        return row["content_hash"] if row is not None else None
+
+    def document_count(self, source_id: str) -> int:
+        """How many of a source's documents are recorded as indexed."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM documents WHERE source_id = ?", (source_id,)
+            ).fetchone()
+        return int(row["n"])
 
     # ---- helpers ----
 

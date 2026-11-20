@@ -234,3 +234,89 @@ def test_a_second_process_can_write_while_this_one_holds_the_registry_open(db_pa
     subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, timeout=60)
     assert sorted(s.name for s in reader.list()) == ["mine", "theirs"]
     assert reader.get(mine.id) is not None
+
+
+# ---- indexed documents (the content hashes an incremental refresh compares against) ----
+#
+# Added for Task 11: the ingest pipeline needs a per-document record of what it last indexed,
+# and the chunk record's fields are fixed by the plan, so the hash cannot live in the index.
+
+
+def test_recording_a_document_then_reading_its_hash_round_trips(registry, source):
+    registry.record_indexed(source.id, "file:///data/docs/heat.md", "abc123")
+    assert registry.indexed_hash(source.id, "file:///data/docs/heat.md") == "abc123"
+
+
+def test_the_hash_of_a_document_that_was_never_indexed_is_none(registry, source):
+    assert registry.indexed_hash(source.id, "file:///data/docs/heat.md") is None
+
+
+def test_recording_the_same_document_again_replaces_its_hash(registry, source):
+    registry.record_indexed(source.id, "file:///a.md", "before")
+    registry.record_indexed(source.id, "file:///a.md", "after")
+    # Mutation this catches: a plain INSERT, which either fails on the second call or leaves
+    # two rows -- and then a refresh compares against whichever row it happens to read.
+    assert registry.indexed_hash(source.id, "file:///a.md") == "after"
+    assert registry.document_count(source.id) == 1
+
+
+def test_document_hashes_are_scoped_to_their_source(registry):
+    first = registry.add(name="one", type="folder", config={})
+    second = registry.add(name="two", type="folder", config={})
+    registry.record_indexed(first.id, "file:///a.md", "hash-one")
+    registry.record_indexed(second.id, "file:///a.md", "hash-two")
+    assert registry.indexed_hash(first.id, "file:///a.md") == "hash-one"
+    assert registry.indexed_hash(second.id, "file:///a.md") == "hash-two"
+
+
+def test_document_count_counts_only_the_named_source(registry):
+    first = registry.add(name="one", type="folder", config={})
+    second = registry.add(name="two", type="folder", config={})
+    for uri in ("file:///a.md", "file:///b.md", "file:///c.md"):
+        registry.record_indexed(first.id, uri, "h")
+    registry.record_indexed(second.id, "file:///a.md", "h")
+    assert (registry.document_count(first.id), registry.document_count(second.id)) == (3, 1)
+
+
+def test_document_count_is_zero_for_a_source_with_nothing_indexed(registry, source):
+    assert registry.document_count(source.id) == 0
+
+
+def test_removing_a_source_forgets_which_of_its_documents_were_indexed(registry):
+    kept = registry.add(name="kept", type="folder", config={})
+    doomed = registry.add(name="doomed", type="folder", config={})
+    registry.record_indexed(kept.id, "file:///a.md", "h")
+    registry.record_indexed(doomed.id, "file:///a.md", "h")
+    registry.remove(doomed.id)
+    # Mutation this catches: deleting only the sources row. Re-adding the same folder would
+    # then skip every document as already indexed while the index held none of them.
+    assert registry.document_count(doomed.id) == 0
+    assert registry.indexed_hash(kept.id, "file:///a.md") == "h"
+
+
+def test_recorded_documents_survive_reopening_the_registry(db_path):
+    first = Registry(db_path)
+    s = first.add(name="docs", type="folder", config={})
+    first.record_indexed(s.id, "file:///a.md", "h")
+    assert Registry(db_path).indexed_hash(s.id, "file:///a.md") == "h"
+
+
+def test_opening_a_registry_written_before_the_documents_table_existed(tmp_path):
+    """A registry file created by an earlier build has no ``documents`` table.
+
+    Opening it must add the table and keep the rows, not fail and not start over: the schema
+    is created with ``IF NOT EXISTS`` on every open and there is no migration step.
+    """
+    db_path = tmp_path / "old.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE sources (id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL,"
+            " config TEXT NOT NULL, status TEXT NOT NULL, last_refresh_at TEXT, last_error TEXT,"
+            " doc_count INTEGER NOT NULL DEFAULT 0, chunk_count INTEGER NOT NULL DEFAULT 0)"
+        )
+        conn.execute(
+            "INSERT INTO sources VALUES ('s1', 'legacy', 'folder', '{}', 'ready', NULL, NULL, 0, 0)"
+        )
+    reopened = Registry(db_path)
+    assert [s.name for s in reopened.list()] == ["legacy"]
+    assert reopened.indexed_hash("s1", "file:///a.md") is None
