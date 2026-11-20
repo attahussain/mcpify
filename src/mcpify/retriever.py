@@ -26,13 +26,16 @@ Design notes that matter to callers:
 * Each method is asked for more than ``limit`` candidates before fusing (see ``_OVERFETCH``):
   a chunk that one method ranks just outside the cut can still win on fusion.
 * Retrieved text is data. Nothing here interprets, executes or follows chunk content; it is
-  windowed and copied into a snippet, no more.
+  sanitised (``mcpify.guardrails``), windowed and copied into a snippet, no more. The
+  sanitising happens first, on the whole chunk, and the window is measured over its result --
+  stripping a finished snippet would leave half of any pattern that lay across the edge.
 """
 
 from __future__ import annotations
 
 import re
 
+from mcpify.guardrails import strip_injected_instructions
 from mcpify.index import DocumentIndex
 from mcpify.models import Chunk, SearchHit
 
@@ -177,6 +180,12 @@ class Retriever:
 
 
 def _hit(chunk: Chunk, query: str, score: float) -> SearchHit:
+    # Sanitise the whole chunk, then window the result -- never the other way round. The
+    # window offsets are computed against the text that will be shown, and a pattern lying
+    # across the window edge is gone before the edge exists, rather than being half-removed
+    # into the fragment a reader would misread. ``redactions`` carries the fact that something
+    # was removed out to the caller; see mcpify.guardrails for what the filter is worth.
+    text, redactions = strip_injected_instructions(chunk.text)
     return SearchHit(
         chunk_id=chunk.chunk_id,
         doc_id=chunk.doc_id,
@@ -184,8 +193,9 @@ def _hit(chunk: Chunk, query: str, score: float) -> SearchHit:
         title=chunk.title,
         section=chunk.section,
         uri=chunk.uri,
-        snippet=snippet(chunk.text, query),
+        snippet=snippet(text, query),
         score=score,
+        redactions=redactions,
     )
 
 

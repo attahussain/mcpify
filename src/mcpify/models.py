@@ -80,3 +80,8 @@ class SearchHit(BaseModel):
     uri: str
     snippet: str
     score: float
+    #: How many spans the injection filter removed from the chunk text this snippet was
+    #: windowed over -- not necessarily from inside the snippet itself. Non-zero means the
+    #: text shown is not the text the document contains, which a client should be able to say
+    #: out loud rather than pass off as a quotation. See :mod:`mcpify.guardrails`.
+    redactions: int = 0
