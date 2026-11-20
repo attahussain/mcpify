@@ -17,6 +17,7 @@ dependencies = [
     "fastembed>=0.9",
     "onnxruntime>=1.20",
     "lancedb>=0.41",
+    "mcp>=2.3",
 ]
 
 [project.optional-dependencies]
