@@ -1,0 +1,236 @@
+"""Tests for the SQLite source registry.
+
+The registry is mcpify's own state, not a source: it is the one thing in the product that is
+written rather than read. Two properties therefore get more attention than the round-trips:
+opening an existing registry must change nothing, and a second process opening it while an
+ingest writes must see a consistent picture -- Task 12's server serves from this file while an
+ingest may be updating it.
+
+Source ids are generated UUIDs, so no test asserts one literally; a test that needs an id
+takes it from the ``Source`` that ``add`` returned.
+"""
+
+import sqlite3
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from mcpify.config import Settings
+from mcpify.registry import Registry
+
+SRC = str(Path(__file__).resolve().parents[1] / "src")
+
+
+@pytest.fixture
+def db_path(tmp_path):
+    return tmp_path / "state" / "mcpify.db"
+
+
+@pytest.fixture
+def registry(db_path):
+    return Registry(db_path)
+
+
+@pytest.fixture
+def source(registry):
+    return registry.add(name="docs", type="folder", config={"path": "/data/docs"})
+
+
+# ---- the five tests from the task brief ----
+
+
+def test_add_then_get_round_trips(registry):
+    s = registry.add(name="docs", type="folder", config={"path": "/data"})
+    assert registry.get(s.id).config["path"] == "/data"
+
+
+def test_new_source_starts_with_status_new(registry):
+    assert registry.add(name="d", type="folder", config={}).status == "new"
+
+
+def test_set_status_error_records_message(registry, source):
+    registry.set_status(source.id, "error", error="boom")
+    assert registry.get(source.id).last_error == "boom"
+
+
+def test_mark_refreshed_sets_timestamp(registry, source):
+    registry.mark_refreshed(source.id)
+    assert registry.get(source.id).last_refresh_at is not None
+
+
+def test_registry_persists_across_instances(tmp_path):
+    s = Registry(tmp_path / "db.sqlite").add(name="d", type="folder", config={})
+    assert Registry(tmp_path / "db.sqlite").get(s.id) is not None
+
+
+# ---- round-tripping every field ----
+
+
+def test_add_returns_the_stored_record(registry):
+    added = registry.add(name="handbook", type="folder", config={"path": "/data", "depth": 2})
+    assert registry.get(added.id) == added
+
+
+def test_nested_config_survives_the_json_round_trip(registry):
+    config = {"path": "/data", "include": ["*.md", "*.pdf"], "limits": {"max_mb": 20}}
+    s = registry.add(name="docs", type="folder", config=config)
+    assert registry.get(s.id).config == config
+
+
+def test_a_new_source_has_zero_counts_and_no_error_or_refresh(registry, source):
+    stored = registry.get(source.id)
+    assert (stored.doc_count, stored.chunk_count) == (0, 0)
+    assert stored.last_error is None and stored.last_refresh_at is None
+
+
+def test_ids_are_distinct_per_source(registry):
+    ids = {registry.add(name="d", type="folder", config={}).id for _ in range(5)}
+    assert len(ids) == 5
+
+
+def test_get_unknown_id_returns_none(registry, source):
+    assert registry.get("not-an-id") is None
+
+
+# ---- status, counts, refresh ----
+
+
+@pytest.mark.parametrize("status", ["new", "indexing", "ready", "error"])
+def test_every_declared_status_round_trips(registry, source, status):
+    registry.set_status(source.id, status)
+    assert registry.get(source.id).status == status
+
+
+def test_set_status_rejects_a_status_outside_the_model(registry, source):
+    with pytest.raises(ValueError):
+        registry.set_status(source.id, "finished")
+    assert registry.get(source.id).status == "new"
+
+
+def test_leaving_the_error_state_clears_the_message(registry, source):
+    registry.set_status(source.id, "error", error="boom")
+    registry.set_status(source.id, "ready")
+    assert registry.get(source.id).last_error is None
+
+
+def test_set_counts_records_both_counts(registry, source):
+    registry.set_counts(source.id, 12, 340)
+    stored = registry.get(source.id)
+    assert (stored.doc_count, stored.chunk_count) == (12, 340)
+
+
+def test_mark_refreshed_records_an_aware_utc_timestamp(registry, source):
+    before = datetime.now(timezone.utc)
+    registry.mark_refreshed(source.id)
+    stamp = registry.get(source.id).last_refresh_at
+    # Aware, not naive: a naive stamp read back in another timezone is off by hours and the
+    # comparison below would be a TypeError.
+    assert stamp.tzinfo is not None
+    assert before <= stamp <= datetime.now(timezone.utc)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda r: r.set_status("missing", "ready"),
+        lambda r: r.set_counts("missing", 1, 1),
+        lambda r: r.mark_refreshed("missing"),
+    ],
+)
+def test_updating_an_unknown_source_raises_rather_than_doing_nothing(registry, source, call):
+    # Silence here would turn a mistaken id in Task 11's ingest into a source that never
+    # leaves "indexing", with nothing anywhere to say why.
+    with pytest.raises(KeyError):
+        call(registry)
+
+
+# ---- list and remove ----
+
+
+def test_list_returns_every_source_in_a_stable_order(registry):
+    for name in ("handbook", "archive", "policies"):
+        registry.add(name=name, type="folder", config={})
+    assert [s.name for s in registry.list()] == ["archive", "handbook", "policies"]
+    assert [s.name for s in registry.list()] == ["archive", "handbook", "policies"]
+
+
+def test_list_is_empty_on_a_fresh_registry(registry):
+    assert registry.list() == []
+
+
+def test_remove_deletes_only_the_named_source(registry):
+    kept = registry.add(name="kept", type="folder", config={})
+    doomed = registry.add(name="doomed", type="folder", config={})
+    registry.remove(doomed.id)
+    assert registry.get(doomed.id) is None
+    assert [s.id for s in registry.list()] == [kept.id]
+
+
+def test_remove_of_an_unknown_source_is_a_no_op(registry, source):
+    registry.remove("never-existed")
+    assert registry.get(source.id) is not None
+
+
+# ---- opening an existing registry ----
+
+
+def test_opening_an_existing_registry_preserves_its_rows(db_path):
+    first = Registry(db_path)
+    s = first.add(name="docs", type="folder", config={"path": "/data"})
+    reopened = Registry(db_path)
+    # Mutation this catches: a schema step that drops or recreates the table on open.
+    assert [r.id for r in reopened.list()] == [s.id]
+    assert reopened.get(s.id).config == {"path": "/data"}
+
+
+def test_opening_the_same_registry_repeatedly_neither_fails_nor_duplicates(db_path):
+    source = Registry(db_path).add(name="docs", type="folder", config={})
+    for _ in range(3):
+        Registry(db_path)
+    assert [s.id for s in Registry(db_path).list()] == [source.id]
+
+
+def test_a_missing_parent_directory_is_created(tmp_path):
+    assert Registry(tmp_path / "a" / "b" / "mcpify.db").list() == []
+
+
+def test_from_settings_uses_the_configured_db_path(tmp_path, model_dir):
+    settings = Settings(data_dir=tmp_path / "data", embedding_model_path=model_dir)
+    added = Registry.from_settings(settings).add(name="d", type="folder", config={})
+    assert settings.db_path.is_file()
+    assert Registry(settings.db_path).get(added.id) is not None
+
+
+# ---- two openers at once ----
+
+
+def test_a_second_instance_sees_what_the_first_wrote(db_path):
+    reader = Registry(db_path)
+    writer = Registry(db_path)
+    added = writer.add(name="docs", type="folder", config={})
+    writer.set_counts(added.id, 3, 9)
+    # The reader was opened first and must not be serving a cached snapshot: Task 12's server
+    # is long-lived and an ingest writes underneath it.
+    assert reader.get(added.id).doc_count == 3
+
+
+def test_the_registry_is_in_wal_mode_so_a_reader_does_not_block_the_writer(db_path):
+    Registry(db_path)
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+
+
+def test_a_second_process_can_write_while_this_one_holds_the_registry_open(db_path):
+    reader = Registry(db_path)
+    mine = reader.add(name="mine", type="folder", config={})
+    code = (
+        f"import sys; sys.path.insert(0, {SRC!r})\n"
+        "from mcpify.registry import Registry\n"
+        f"Registry({str(db_path)!r}).add(name='theirs', type='folder', config={{}})\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, timeout=60)
+    assert sorted(s.name for s in reader.list()) == ["mine", "theirs"]
+    assert reader.get(mine.id) is not None
