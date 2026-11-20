@@ -43,6 +43,12 @@ _BY_SUFFIX = {
 }
 
 
+#: What ``extract`` can turn into text. A connector should discover only these, and a test in
+#: tests/test_connector_folder.py holds the folder connector's list to them.
+SUPPORTED_SUFFIXES: frozenset[str] = frozenset(_BY_SUFFIX)
+SUPPORTED_CONTENT_TYPES: frozenset[str] = frozenset(_BY_CONTENT_TYPE)
+
+
 def _decode(payload: bytes) -> str:
     return payload.decode("utf-8-sig")
 
