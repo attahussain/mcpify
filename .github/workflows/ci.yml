@@ -1,0 +1,170 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Two things about this workflow are decisions rather than boilerplate, and both were
+# carried unresolved through earlier tasks.
+#
+# 1. There is no `-W error` on the pytest command line, and that is deliberate. Warnings
+#    *are* errors for this suite -- the `filterwarnings` list in pyproject.toml starts with
+#    "error" -- but it is set there rather than here. `pytest -W error` on the command line
+#    takes precedence over the ini list, which would discard the one scoped exemption the
+#    list carries (trafilatura importing urllib3.contrib.socks warns that PySocks is
+#    missing) and fail four tests in tests/test_extract.py on a third-party warning about a
+#    capability mcpify deliberately does not have. Putting it in pyproject instead means
+#    plain `pytest` is strict for everyone, locally and here, and this file needs no flags.
+#
+# 2. Nothing provisions the embedding weights into a clean runner, and the test suite cannot
+#    run without them -- `tests/conftest.py` fails every test that needs an embedder if the
+#    bge-small-en-v1.5 ONNX files are not on disk, and mcpify itself never downloads
+#    anything (`mcpify.embeddings` forces HF_HUB_OFFLINE=1 before fastembed is imported). So
+#    the weights are fetched in their own step, before the tests, with the network available
+#    and nothing else happening; that step is the only one in the workflow that is allowed
+#    out. The tests then run with HF_HUB_OFFLINE=1 and with pytest-socket blocking every
+#    address but loopback (see `addopts` in pyproject.toml for why loopback has to be
+#    allowed). A cache miss costs one download of roughly 30 MB; a cache hit costs nothing.
+
+env:
+  # The repository the ONNX weights come from, and the directory tests/conftest.py looks in.
+  # Declared once so the cache key, the fetch step and the cache path cannot disagree.
+  EMBEDDING_REPO: Qdrant/bge-small-en-v1.5-onnx-Q
+
+jobs:
+  test:
+    name: tests (${{ matrix.os }}, python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install
+        run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
+
+      # Keyed on the model repository, so the weights are downloaded once per runner image
+      # and reused by every later run. Not keyed on the lockfile: the weights have nothing to
+      # do with the Python dependencies and re-downloading them on a dependency bump would be
+      # 30 MB of nothing.
+      - name: Restore embedding weights
+        id: weights
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface/hub
+          key: hf-${{ runner.os }}-${{ env.EMBEDDING_REPO }}
+
+      # The one step with network access. It runs before the tests and does nothing else, so
+      # "the tests reached the network" and "the weights were fetched" cannot be confused.
+      - name: Fetch embedding weights
+        if: steps.weights.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          from huggingface_hub import snapshot_download
+          print(snapshot_download(os.environ["EMBEDDING_REPO"]))
+          PY
+
+      # Resolve the snapshot directory and hand it to both the test suite and the benchmark.
+      # The snapshot name is a commit hash, so it cannot be hardcoded; conftest.py globs for
+      # it too, but the benchmark runs outside pytest and needs it in the environment.
+      - name: Locate embedding weights
+        shell: bash
+        run: |
+          python - <<'PY' >> "$GITHUB_ENV"
+          import os
+          from pathlib import Path
+
+          repo = os.environ["EMBEDDING_REPO"].replace("/", "--")
+          root = Path.home() / ".cache/huggingface/hub" / f"models--{repo}" / "snapshots"
+          found = [d for d in sorted(root.glob("*")) if (d / "model_optimized.onnx").is_file()]
+          if not found:
+              raise SystemExit(f"no ONNX weights under {root}")
+          print(f"MCPIFY_EMBEDDING_MODEL_PATH={found[0]}")
+          print(f"MCPIFY_TEST_EMBEDDING_MODEL_DIR={found[0]}")
+          PY
+
+      # No warning flags and no network flags: both live in pyproject.toml, so this command
+      # is the same one a contributor runs. HF_HUB_OFFLINE is belt and braces on top of
+      # pytest-socket and on top of mcpify.embeddings setting it itself.
+      - name: Tests
+        env:
+          HF_HUB_OFFLINE: "1"
+          TRANSFORMERS_OFFLINE: "1"
+        run: python -m pytest -q
+
+  benchmark:
+    name: retrieval benchmark
+    runs-on: ubuntu-latest
+    needs: test
+    # The benchmark reports a measurement; it does not gate the build. A retrieval score that
+    # moved is something to look at, not a reason to refuse a merge, and a threshold here
+    # would either be loose enough to be meaningless or tight enough to fail on noise.
+    continue-on-error: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install
+        run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
+
+      - name: Restore embedding weights
+        id: weights
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface/hub
+          key: hf-${{ runner.os }}-${{ env.EMBEDDING_REPO }}
+
+      - name: Fetch embedding weights
+        if: steps.weights.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          from huggingface_hub import snapshot_download
+          print(snapshot_download(os.environ["EMBEDDING_REPO"]))
+          PY
+
+      - name: Locate embedding weights
+        shell: bash
+        run: |
+          python - <<'PY' >> "$GITHUB_ENV"
+          import os
+          from pathlib import Path
+
+          repo = os.environ["EMBEDDING_REPO"].replace("/", "--")
+          root = Path.home() / ".cache/huggingface/hub" / f"models--{repo}" / "snapshots"
+          found = [d for d in sorted(root.glob("*")) if (d / "model_optimized.onnx").is_file()]
+          if not found:
+              raise SystemExit(f"no ONNX weights under {root}")
+          print(f"MCPIFY_EMBEDDING_MODEL_PATH={found[0]}")
+          PY
+
+      - name: Run benchmark
+        shell: bash
+        env:
+          HF_HUB_OFFLINE: "1"
+          TRANSFORMERS_OFFLINE: "1"
+        run: python evals/run_retrieval.py --markdown | tee -a "$GITHUB_STEP_SUMMARY"

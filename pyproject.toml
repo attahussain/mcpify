@@ -25,14 +25,36 @@ dependencies = [
 mcpify = "mcpify.cli:main"
 
 [project.optional-dependencies]
-dev = ["pytest"]
+# pytest-socket enforces the no-network promise (see ``addopts`` below); pyyaml is what
+# ``evals/run_retrieval.py`` reads the answer key with. Neither is needed at runtime.
+dev = ["pytest", "pytest-socket", "pyyaml>=6.0"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mcpify"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# "src" for the package, "." so tests can import ``evals.run_retrieval``.
 pythonpath = ["src", "."]
+# mcpify reaches no network, at runtime or under test, and this is what holds it to that
+# rather than trusting it. Loopback is allowed because it has to be: the MCP SDK's in-process
+# and stdio transports are built on ``socket.socketpair``, which on Windows is a loopback
+# AF_INET pair, and blocking it outright fails 62 tests in tests/test_mcp_server.py without
+# saying anything about network access. Everything that is not 127.0.0.1 or ::1 raises.
+addopts = "--disable-socket --allow-hosts=127.0.0.1,::1"
 filterwarnings = [
+    # Warnings are errors, so a new one from mcpify's own code fails the build instead of
+    # scrolling past. Carried unresolved since Task 4 and settled here rather than being
+    # pushed into the CI command line: `pytest -W error` on the command line *overrides* this
+    # list, so the exemption below would stop applying and four tests in tests/test_extract.py
+    # would fail on a third-party warning. Keeping both lines here means plain `pytest` is
+    # strict and CI needs no warning flags at all.
+    "error",
+    # trafilatura imports urllib3.contrib.socks, which warns that PySocks is not installed.
+    # mcpify never opens a network connection, let alone through a SOCKS proxy, so the
+    # warning is about a capability the product deliberately does not have. The alternative --
+    # taking a dependency on PySocks to silence it -- would add a networking library to an
+    # offline tool. Scoped to this one message and this one category, so any other
+    # DependencyWarning still fails.
     "ignore:SOCKS support in urllib3:urllib3.exceptions.DependencyWarning",
 ]

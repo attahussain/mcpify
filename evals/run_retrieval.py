@@ -305,14 +305,14 @@ class BenchmarkReport:
                     "the passage it puts FIRST is from a different year's review. Both paths "
                     "do it. A query naming a year does not reliably reach that year's "
                     "document in this corpus, in which the generated references make the "
-                    "current year a low-IDF token that BM25 can barely weight. See the "
-                    "spotlight below for the passages."
+                    "current year a low-IDF token that BM25 can barely weight. The "
+                    "spotlight above prints the passages."
                     % SPOTLIGHT_QUERY
                 )
             else:
                 out.append(
                     "Ruling 9, settled: the query %r reaches the right year's review at "
-                    "rank 1 on the shipped path. See the spotlight below."
+                    "rank 1 on the shipped path. The spotlight above prints the passages."
                     % SPOTLIGHT_QUERY
                 )
         if self.shipped_agreement_top1 < 1.0:
@@ -627,9 +627,29 @@ def _legs(index: DocumentIndex, query: str, limit: int) -> dict[str, list[str]]:
 
     candidates = max(limit * _OVERFETCH, _MIN_CANDIDATES)
     return {
-        "bm25": [c.chunk_id for c, _ in index.bm25(query, limit=candidates, sources=None)],
-        "vector": [c.chunk_id for c, _ in index.vector(query, limit=candidates, sources=None)],
+        "bm25": _stable(index.bm25(query, limit=candidates, sources=None)),
+        "vector": _stable(index.vector(query, limit=candidates, sources=None)),
     }
+
+
+def _stable(pairs: Sequence[tuple[Chunk, float]]) -> list[str]:
+    """One leg's chunk ids, ordered by score and then by chunk id.
+
+    The second key is the point. LanceDB decides the order among equal scores, and it does not
+    decide the same way twice: BM25 puts three chunks at 3.1845 for one corpus query, and
+    float32 cosine distances coincide too. Taking the order as returned made the benchmark
+    irreproducible -- two runs minutes apart reported RRF fusion at MRR@10 0.860 and 0.871,
+    and the year slice at 0.778 and 0.861, because fusion reads *ranks* and a swap inside one
+    leg moves a chunk in both lists at once. A number that moves by eight points between runs
+    cannot support a claim about which method is better.
+
+    Breaking ties on the chunk id is arbitrary, and that is exactly what makes it sound: the
+    order among equally scoring chunks carries no information, so pinning it measures the
+    ranking algorithm instead of sampling LanceDB's tie-break lottery. The shipped retriever
+    does not do this -- it takes whatever order it is given -- so the benchmark is measuring
+    the algorithm the retriever implements rather than one run of it.
+    """
+    return [chunk.chunk_id for chunk, score in sorted(pairs, key=lambda p: (-p[1], p[0].chunk_id))]
 
 
 def _fused(legs: dict[str, list[str]]) -> list[str]:
@@ -750,6 +770,18 @@ def to_markdown(report: BenchmarkReport) -> str:
         "recall@10 would read close to 1.0 for every row above. That is why the table reports "
         "rank-sensitive scores."
     )
+    lines.append(
+        "- The table is reproducible to about a thousandth, not exactly. Each leg is sorted "
+        "by score and then by chunk id so that LanceDB's order among equal scores cannot move "
+        "a number (before that pin, RRF fusion read 0.860 and 0.871 on two runs minutes "
+        "apart), but which chunks fall inside the candidate cut can still change when scores "
+        "tie at the boundary. Measured over three consecutive runs: top-1 identical in every "
+        "row, MRR@10 within 0.003, top-3 within 0.012."
+    )
+    lines.append(
+        "- The margins are not all large. Read the top-3 and nDCG columns before the top-1 "
+        "column: a top-1 difference of 0.012 on 86 questions is one question."
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -807,7 +839,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--markdown", action="store_true", help="Print a Markdown table.")
     args = parser.parse_args(argv)
-    report = run_benchmark(args.corpus, args.questions, model_path=args.model_path)
+    try:
+        report = run_benchmark(args.corpus, args.questions, model_path=args.model_path)
+    except FileNotFoundError as exc:
+        # The one failure a reader of this script will actually hit, and a traceback is a poor
+        # way to say "the weights are not there". mcpify downloads nothing, so this is never
+        # self-correcting and the message has to name the way out.
+        sys.stderr.write(
+            f"error: {exc}\n"
+            "The benchmark embeds text locally and never downloads anything. Put the "
+            "bge-small-en-v1.5 ONNX files in that directory, or pass --model-path, or set "
+            "MCPIFY_EMBEDDING_MODEL_PATH.\n"
+        )
+        return 2
     sys.stdout.write(to_markdown(report) if args.markdown else to_text(report))
     return 0
 
