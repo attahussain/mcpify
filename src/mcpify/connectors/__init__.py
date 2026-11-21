@@ -25,6 +25,7 @@ from mcpify.models import RawDoc
 __all__ = [
     "Connector",
     "ConnectorConfigError",
+    "connector_types",
     "get_connector",
     "register_connector",
 ]
@@ -74,6 +75,11 @@ def get_connector(type_name: str) -> Connector:
     if type_name not in _REGISTRY:
         raise KeyError(f"no connector registered for source type {type_name!r}")
     return _REGISTRY[type_name]()
+
+
+def connector_types() -> list[str]:
+    """The registered type names, sorted. What a CLI can offer when asked for an unknown one."""
+    return sorted(_REGISTRY)
 
 
 # At the foot of the module, not the top: ``folder`` imports the names defined above, which
