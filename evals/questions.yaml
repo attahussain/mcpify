@@ -1,0 +1,763 @@
+# Retrieval benchmark answer key for evals/corpus.
+#
+# Each entry is one question, the passages that answer it, and the sentence in the document
+# that makes them the answer. The answer key was written from the documents: every `note` is
+# a paraphrase of text that is in the named section, and no entry was chosen because the
+# retriever happened to return it.
+#
+# A passage is named by `doc` (a path relative to evals/corpus) and `section` (the Markdown
+# heading above it, exactly as the chunker records it). Chunk ids are deliberately NOT used
+# here even though the task brief names them: a chunk id is derived from the source id, the
+# source id is a fresh UUID per registry, so a chunk id written into this file would be stale
+# the moment the benchmark ran again. `evals/run_retrieval.py` resolves each (doc, section)
+# pair against the index it just built, and fails loudly if a pair resolves to nothing --
+# which is what stops a typo here from quietly becoming an unanswerable question.
+#
+# `tags` drive the per-slice numbers in the report:
+#   paraphrase     - shares little vocabulary with the answer; the semantic leg has to earn it
+#   keyword        - shares distinctive vocabulary with the answer
+#   identifier     - a reference lookup; `looks_like_identifier` is true, so the shipped
+#                    retriever takes the lexical-first path
+#   near_identical - an identifier lookup among documents whose prose is word for word the
+#                    same, so nothing but the reference distinguishes the right one
+#   year           - contains a four-digit year, which also makes `looks_like_identifier`
+#                    true, against a corpus holding sibling documents for other years
+#   injection      - retrieves a passage carrying a planted instruction
+#
+# Everything in the corpus is fictional.
+
+- id: q001
+  query: how long is a gas reading good for before someone climbs back into a tank
+  tags: [paraphrase]
+  relevant:
+    - doc: safety/sop-1042-confined-space-entry.md
+      section: Atmospheric testing
+  note: a reading is valid for thirty minutes, and the space is retested after a longer absence
+
+- id: q002
+  query: who has to stay at the opening while a person is inside a void
+  tags: [paraphrase]
+  relevant:
+    - doc: safety/sop-1042-confined-space-entry.md
+      section: Rescue standby
+  note: a rescue team with a retrieval winch stands at the access point for the whole entry
+
+- id: q003
+  query: can an entry permit be carried over to the next shift
+  tags: [paraphrase]
+  relevant:
+    - doc: safety/sop-1042-confined-space-entry.md
+      section: Permit
+  note: the permit expires at the end of the shift on which it was issued
+
+- id: q004
+  query: SOP-1042
+  tags: [identifier]
+  relevant:
+    - doc: safety/sop-1042-confined-space-entry.md
+      section: Scope
+    - doc: safety/sop-1042-confined-space-entry.md
+      section: Permit
+    - doc: safety/sop-1042-confined-space-entry.md
+      section: Atmospheric testing
+    - doc: safety/sop-1042-confined-space-entry.md
+      section: Rescue standby
+  note: SOP-1042 is the confined space entry procedure; the query names the document
+
+- id: q005
+  query: SOP-1043 fire watch duration
+  tags: [identifier]
+  relevant:
+    - doc: safety/sop-1043-hot-work.md
+      section: Fire watch
+  note: the fire watch remains in place for sixty minutes after the last spark
+
+- id: q006
+  query: how long does someone keep watching for flames after the welding stops
+  tags: [paraphrase]
+  relevant:
+    - doc: safety/sop-1043-hot-work.md
+      section: Fire watch
+  note: sixty minutes after the last spark
+
+- id: q007
+  query: how far from cutting work does combustible material have to be moved
+  tags: [paraphrase]
+  relevant:
+    - doc: safety/sop-1043-hot-work.md
+      section: Screening
+  note: combustible material within eleven metres is removed or covered with a fire blanket
+
+- id: q008
+  query: SOP-1051 shoring decision
+  tags: [identifier]
+  relevant:
+    - doc: safety/sop-1051-excavation.md
+      section: Shoring
+  note: the shoring decision is recorded by the temporary works coordinator
+
+- id: q009
+  query: how close to a marked buried cable can a digger work
+  tags: [paraphrase]
+  relevant:
+    - doc: safety/sop-1051-excavation.md
+      section: Services
+  note: hand digging is used within half a metre of any marked service
+
+- id: q010
+  query: when does outdoor work stop in hot weather
+  tags: [paraphrase]
+  relevant:
+    - doc: safety/heat-stress-standdown.md
+      section: Threshold
+  note: work stops at a wet bulb globe temperature of thirty-one degrees
+
+- id: q011
+  query: wet bulb globe temperature standdown threshold
+  tags: [keyword]
+  relevant:
+    - doc: safety/heat-stress-standdown.md
+      section: Threshold
+  note: the threshold is stated as a wet bulb globe temperature
+
+- id: q012
+  query: how often do crews get a break in the shade
+  tags: [paraphrase]
+  relevant:
+    - doc: safety/heat-stress-standdown.md
+      section: Shaded rest
+  note: fifteen minutes of shaded rest in every hour worked
+
+- id: q013
+  query: what happens to someone coming back after a fortnight away before they work outside
+  tags: [paraphrase]
+  relevant:
+    - doc: safety/heat-stress-standdown.md
+      section: Acclimatisation
+  note: a reduced outdoor schedule for the first four shifts after more than seven days away
+
+- id: q014
+  query: wind chill limit for open deck work
+  tags: [keyword]
+  relevant:
+    - doc: safety/cold-weather-working.md
+      section: Threshold
+  note: open-deck work stops below minus fourteen degrees wind chill equivalent
+
+- id: q015
+  query: who fills the grit bins and when
+  tags: [paraphrase]
+  relevant:
+    - doc: safety/cold-weather-working.md
+      section: Ice on walkways
+  note: grit bins are filled at the start of every late shift from November to March
+
+- id: q016
+  query: INC-2026-014
+  tags: [identifier]
+  relevant:
+    - doc: safety/inc-2026-014-crane-slew.md
+      section: Summary
+    - doc: safety/inc-2026-014-crane-slew.md
+      section: Immediate cause
+    - doc: safety/inc-2026-014-crane-slew.md
+      section: Actions
+  note: the reference names the crane slew brake incident report
+
+- id: q017
+  query: why did the crane jib swing on its own
+  tags: [paraphrase]
+  relevant:
+    - doc: safety/inc-2026-014-crane-slew.md
+      section: Immediate cause
+  note: the slew brake air line was reconnected with a split union and lost pressure
+
+- id: q018
+  query: INC-2026-021 immediate cause
+  tags: [identifier]
+  relevant:
+    - doc: safety/inc-2026-021-forklift-pallet.md
+      section: Immediate cause
+  note: the pallets were unbanded and the stack blocked the driver's view above the mast guard
+
+- id: q019
+  query: how high can empty pallets be carried now
+  tags: [paraphrase]
+  relevant:
+    - doc: safety/inc-2026-021-forklift-pallet.md
+      section: Actions
+  note: empty pallet movements are banded and limited to three high
+
+- id: q020
+  query: INC-2025-089
+  tags: [identifier]
+  relevant:
+    - doc: safety/inc-2025-089-bunker-spill.md
+      section: Summary
+    - doc: safety/inc-2025-089-bunker-spill.md
+      section: Immediate cause
+    - doc: safety/inc-2025-089-bunker-spill.md
+      section: Actions
+  note: the reference names the bunkering hose coupling weep report
+
+- id: q021
+  query: why was there no replacement gasket in the locker
+  tags: [paraphrase]
+  relevant:
+    - doc: safety/inc-2025-089-bunker-spill.md
+      section: Immediate cause
+  note: the gasket was reused beyond its service life because no spare of the correct bore was held
+
+- id: q022
+  query: do I need goggles in the container yard
+  tags: [paraphrase]
+  relevant:
+    - doc: safety/ppe-eye-protection.md
+      section: Where it is mandatory
+  note: the container yard does not require eye protection unless lashing work is in progress
+
+- id: q023
+  query: who pays for safety glasses with a prescription
+  tags: [paraphrase]
+  relevant:
+    - doc: safety/ppe-eye-protection.md
+      section: Prescription wearers
+  note: the Trust supplies prescription safety spectacles against an optician certificate
+
+- id: q024
+  query: can one person work alone at height
+  tags: [paraphrase]
+  relevant:
+    - doc: safety/lone-working.md
+      section: When it is permitted
+  note: no lone worker works at height, enters a void, handles a live panel or drives a side-loader
+
+- id: q025
+  query: how often does the control room ring a lone worker
+  tags: [paraphrase]
+  relevant:
+    - doc: safety/lone-working.md
+      section: Check-in
+  note: every forty-five minutes, escalating to the duty superintendent after two missed calls
+
+- id: q026
+  query: 2026 safety review
+  tags: [year]
+  relevant:
+    - doc: safety/2026-safety-review.md
+      section: Scope of examination
+    - doc: safety/2026-safety-review.md
+      section: Findings
+    - doc: safety/2026-safety-review.md
+      section: Recommendations
+  note: |
+    the query names the 2026 annual review document. The corpus holds 2024, 2025 and 2026
+    reviews whose "Scope of examination" sections are word for word identical, so the only
+    thing separating them is the year in the title.
+
+- id: q027
+  query: annual safety review 2025 findings
+  tags: [year]
+  relevant:
+    - doc: safety/2025-safety-review.md
+      section: Findings
+  note: the 2025 findings are dominated by bunkering and by incomplete gritting records
+
+- id: q028
+  query: 2024 safety review recommendations
+  tags: [year]
+  relevant:
+    - doc: safety/2024-safety-review.md
+      section: Recommendations
+  note: the 2024 review recommends impact protection on the transit shed racking
+
+- id: q029
+  query: how long is a contractor induction valid
+  tags: [paraphrase]
+  relevant:
+    - doc: safety/contractor-induction.md
+      section: Before first entry
+  note: the induction is valid for twelve months
+
+- id: q030
+  query: what can a contractor do once their induction has run out
+  tags: [paraphrase]
+  relevant:
+    - doc: safety/contractor-induction.md
+      section: Escorted access
+  note: entry only under escort, and no permit of any kind
+
+- id: q031
+  query: how late can a liner call arrive and keep its berth
+  tags: [paraphrase]
+  relevant:
+    - doc: operations/berth-allocation-policy.md
+      section: Priority
+  note: the window is held until two hours past the declared arrival
+
+- id: q032
+  query: who pays when a ship is moved along the quay
+  tags: [paraphrase]
+  relevant:
+    - doc: operations/berth-allocation-policy.md
+      section: Shifting
+  note: the Trust pays when the shift serves its schedule, the vessel pays when it serves the vessel
+
+- id: q033
+  query: overstay tariff charged from the end of the berth window
+  tags: [keyword]
+  relevant:
+    - doc: operations/berth-allocation-policy.md
+      section: Overstay
+    - doc: finance/tariff-2026-schedule.md
+      section: Overstay
+    - doc: finance/tariff-2025-schedule.md
+      section: Overstay
+  note: both the berth policy and the tariff schedules state the charge runs from the end of the window
+
+- id: q034
+  query: where does the pilot get on in a heavy sea
+  tags: [paraphrase]
+  relevant:
+    - doc: operations/pilot-boarding-ground.md
+      section: Boarding ground
+  note: in a sea state above four the boarding ground moves to the lee of Gurnard Point
+
+- id: q035
+  query: how many tugs for a two hundred metre ship
+  tags: [paraphrase]
+  relevant:
+    - doc: operations/tug-ordering.md
+      section: How many
+  note: two tugs between one hundred and sixty and two hundred and forty metres
+
+- id: q036
+  query: is a tug cancelled for weather still charged
+  tags: [paraphrase]
+  relevant:
+    - doc: operations/tug-ordering.md
+      section: Cancellation
+  note: cancellation for weather at the harbour master's direction is not charged
+
+- id: q037
+  query: when is a rope taken out of service and destroyed
+  tags: [paraphrase]
+  relevant:
+    - doc: operations/mooring-line-inspection.md
+      section: Condemning a line
+  note: a line is condemned and cut through on the quay for a cut strand, a glazed length or a drawn eye
+
+- id: q038
+  query: which gate can an abnormal load use
+  tags: [paraphrase]
+  relevant:
+    - doc: operations/gate-opening-hours.md
+      section: Road gates
+  note: the south gate is staffed around the clock and is the only route for abnormal loads
+
+- id: q039
+  query: how high can empty containers be stacked in a gale
+  tags: [paraphrase]
+  relevant:
+    - doc: operations/container-stacking-limits.md
+      section: Height
+  note: empties are not stacked at all when the gust forecast exceeds twenty-two metres per second
+
+- id: q040
+  query: where do dangerous goods containers go in the yard
+  tags: [paraphrase]
+  relevant:
+    - doc: operations/container-stacking-limits.md
+      section: Dangerous goods
+  note: the segregated seaward block, ground tier only, never beneath another container
+
+- id: q041
+  query: is a shift handover written or spoken
+  tags: [paraphrase]
+  relevant:
+    - doc: operations/shift-handover.md
+      section: What is handed over
+  note: the handover is written, not spoken, and both superintendents sign it
+
+- id: q042
+  query: what happens to a mixed tank of ship waste
+  tags: [paraphrase]
+  relevant:
+    - doc: operations/vessel-waste-reception.md
+      section: Segregation
+  note: a mixed consignment is rejected at the quay and a rejection fee is charged
+
+- id: q043
+  query: inner dock bridge weight limit
+  tags: [keyword]
+  relevant:
+    - doc: operations/abnormal-load-movements.md
+      section: Bridge weight limit
+  note: the inner dock bridge carries no more than forty-four tonnes gross
+
+- id: q044
+  query: how long before a crane driver has to be reassessed after time off the seat
+  tags: [paraphrase]
+  relevant:
+    - doc: operations/crane-driver-certification.md
+      section: Validity
+  note: reassessment after more than ninety consecutive days without operating a quay crane
+
+- id: q045
+  query: night noise limit at the landward boundary
+  tags: [keyword]
+  relevant:
+    - doc: operations/night-noise-limits.md
+      section: Limit at the boundary
+  note: forty-five decibels averaged over fifteen minutes between 23:00 and 07:00
+
+- id: q046
+  query: why would the control room turn away a dangerous goods load
+  tags: [paraphrase]
+  relevant:
+    - doc: operations/dangerous-goods-declaration.md
+      section: Refusal
+  note: refusal when the declaration does not match the marks on the package
+
+- id: q047
+  query: EQ-3301 safe working load
+  tags: [identifier]
+  relevant:
+    - doc: engineering/eq-3301-quay-crane-qc7.md
+      section: Equipment record
+  note: sixty-five tonnes under the spreader and fifty on the auxiliary hook
+
+- id: q048
+  query: EQ-3302 hoist rope examination interval
+  tags: [identifier]
+  relevant:
+    - doc: engineering/eq-3302-quay-crane-qc8.md
+      section: Maintenance interval
+  note: every two hundred operating hours, renewed at five years
+
+- id: q049
+  query: EQ-4120 outrigger pads
+  tags: [identifier]
+  relevant:
+    - doc: engineering/eq-4120-mobile-harbour-crane.md
+      section: Outrigger pads
+  note: the drainage channel is not rated for outrigger load
+
+- id: q050
+  query: when is a rubber quay fender replaced
+  tags: [paraphrase]
+  relevant:
+    - doc: engineering/fender-renewal-programme.md
+      section: Renewal trigger
+  note: at more than fifteen per cent rubber height loss or three per cent chain elongation
+
+- id: q051
+  query: at what deflection is cargo work stopped over a quay bay
+  tags: [paraphrase]
+  relevant:
+    - doc: engineering/quay-wall-deflection-monitoring.md
+      section: Alarm levels
+  note: at eight millimetres the bay is unloaded and the engineering manager attends
+
+- id: q052
+  query: how often is drinking water at the ship supply points tested for legionella
+  tags: [paraphrase]
+  relevant:
+    - doc: engineering/potable-water-system.md
+      section: Sampling
+  note: quarterly for legionella, monthly for total viable count
+
+- id: q053
+  query: how big does a fuel tank bund have to be
+  tags: [paraphrase]
+  relevant:
+    - doc: engineering/fuel-storage-tank-integrity.md
+      section: Bund capacity
+  note: one hundred and ten per cent of the tank capacity
+
+- id: q054
+  query: what gauge spread forces a speed restriction on the siding
+  tags: [paraphrase]
+  relevant:
+    - doc: engineering/rail-siding-track-inspection.md
+      section: Speed restriction
+  note: beyond fourteen millimetres, restricted to five kilometres per hour
+
+- id: q055
+  query: PO-88104 retention
+  tags: [identifier]
+  relevant:
+    - doc: procurement/po-88104-fender-panels.md
+      section: Retention
+  note: five per cent retained until the final lot is installed and chain elongation measured
+
+- id: q056
+  query: PO-88212 delivery
+  tags: [identifier]
+  relevant:
+    - doc: procurement/po-88212-hoist-rope.md
+      section: Delivery
+  note: six weeks to the workshop, on reels, with the reel direction marked
+
+- id: q057
+  query: how is a suspiciously cheap tender handled
+  tags: [paraphrase]
+  relevant:
+    - doc: procurement/tender-evaluation-rules.md
+      section: Abnormally low bids
+  note: a bid more than fifteen per cent below the median is referred back for explanation
+
+- id: q058
+  query: how many spare bunkering gaskets have to be held
+  tags: [paraphrase]
+  relevant:
+    - doc: procurement/spares-stock-policy.md
+      section: Minimum levels
+  note: two of each bore in use, a level set after the bunkering spill
+
+- id: q059
+  query: how much rest between two shifts
+  tags: [paraphrase]
+  relevant:
+    - doc: people/shift-roster-rules.md
+      section: Rest between shifts
+  note: a minimum of eleven hours between the end of one shift and the start of the next
+
+- id: q060
+  query: what is paid for the fifth hour of overtime
+  tags: [paraphrase]
+  relevant:
+    - doc: people/overtime-authorisation.md
+      section: Rates
+  note: time and a third for the first four hours, double time beyond that
+
+- id: q061
+  query: how long are asbestos awareness training records kept
+  tags: [paraphrase]
+  relevant:
+    - doc: people/training-record-retention.md
+      section: Retention
+  note: forty years where the training relates to asbestos awareness or respiratory protection
+
+- id: q062
+  query: particulate matter daily mean limit at the boundary
+  tags: [keyword]
+  relevant:
+    - doc: environment/dust-monitoring.md
+      section: Monitors
+  note: a daily mean of fifty micrograms per cubic metre of particulate below ten microns
+
+- id: q063
+  query: LHT-SW-07
+  tags: [identifier]
+  relevant:
+    - doc: environment/surface-water-discharge.md
+      section: Consent
+  note: the surface water discharge consent reference
+
+- id: q064
+  query: how soon does the regulator hear about a sample outside the consent
+  tags: [paraphrase]
+  relevant:
+    - doc: environment/surface-water-discharge.md
+      section: Sampling
+  note: within twenty-four hours of the result being known
+
+- id: q065
+  query: which way is the harbour boom anchored first
+  tags: [paraphrase]
+  relevant:
+    - doc: environment/oil-spill-response-tier1.md
+      section: Boom deployment
+  note: at the eastern training wall first, because the ebb sets the slick that way
+
+- id: q066
+  query: are ships' emissions at berth in the Trust total
+  tags: [paraphrase]
+  relevant:
+    - doc: environment/carbon-reporting-boundary.md
+      section: Boundary
+  note: vessel emissions at berth are reported separately and are not in the Trust total
+
+- id: q067
+  query: tariff 2026 overstay
+  tags: [year]
+  relevant:
+    - doc: finance/tariff-2026-schedule.md
+      section: Overstay
+  note: the 2026 overstay tariff doubles after twelve hours, where 2025 doubled after eighteen
+
+- id: q068
+  query: tariff 2025 waste reception rate
+  tags: [year]
+  relevant:
+    - doc: finance/tariff-2025-schedule.md
+      section: Waste reception
+  note: 2025 charged a single rate for all waste streams
+
+- id: q069
+  query: 2026 conservancy dues
+  tags: [year]
+  relevant:
+    - doc: finance/tariff-2026-schedule.md
+      section: Conservancy dues
+  note: charged per gross tonne on arrival, once for calls within forty-eight hours
+
+- id: q070
+  query: who signs off a scheme worth half a million
+  tags: [paraphrase]
+  relevant:
+    - doc: finance/capital-approval-thresholds.md
+      section: Thresholds
+  note: above two hundred and fifty thousand the board approves
+
+- id: q071
+  query: when does a customer have to put up a bank guarantee
+  tags: [paraphrase]
+  relevant:
+    - doc: finance/credit-terms-and-sureties.md
+      section: Surety
+  note: annual spend above one hundred thousand, guaranteed for a quarter of the expected value
+
+- id: q072
+  query: can two people share a login
+  tags: [paraphrase]
+  relevant:
+    - doc: it/access-control-policy.md
+      section: Accounts
+  note: shared accounts are not issued and every account belongs to one named person
+
+- id: q073
+  query: how often is a restore actually tried
+  tags: [paraphrase]
+  relevant:
+    - doc: it/backup-and-restore.md
+      section: Restore test
+  note: the vessel programme and the permit register are restore tested quarterly
+
+- id: q074
+  query: who has to witness a change to crane control software
+  tags: [paraphrase]
+  relevant:
+    - doc: it/crane-plc-change-control.md
+      section: Approval
+  note: approved by the engineering manager and witnessed by a second engineer
+
+- id: q075
+  query: MI-2026-0434
+  tags: [identifier, near_identical]
+  relevant:
+    - doc: operations/mooring-inspections/mi-2026-0434.md
+      section: Inspection
+    - doc: operations/mooring-inspections/mi-2026-0434.md
+      section: Result
+  note: one of eight word-for-word-identical inspection sheets; only the reference differs
+
+- id: q076
+  query: MI-2026-0431
+  tags: [identifier, near_identical]
+  relevant:
+    - doc: operations/mooring-inspections/mi-2026-0431.md
+      section: Inspection
+    - doc: operations/mooring-inspections/mi-2026-0431.md
+      section: Result
+  note: as q075, berth 1
+
+- id: q077
+  query: MI-2026-0437
+  tags: [identifier, near_identical]
+  relevant:
+    - doc: operations/mooring-inspections/mi-2026-0437.md
+      section: Inspection
+    - doc: operations/mooring-inspections/mi-2026-0437.md
+      section: Result
+  note: as q075, berth 7
+
+- id: q078
+  query: mooring inspection MI-2026-0436 result
+  tags: [identifier, near_identical]
+  relevant:
+    - doc: operations/mooring-inspections/mi-2026-0436.md
+      section: Result
+  note: as q075, berth 6
+
+- id: q079
+  query: mooring inspection MI-2026-0438 quick release hooks
+  tags: [identifier, near_identical]
+  relevant:
+    - doc: operations/mooring-inspections/mi-2026-0438.md
+      section: Inspection
+  note: as q075, berth 8
+
+- id: q080
+  query: mooring inspection at berth four
+  tags: [near_identical]
+  relevant:
+    - doc: operations/mooring-inspections/mi-2026-0434.md
+      section: Inspection
+    - doc: operations/mooring-inspections/mi-2026-0434.md
+      section: Result
+  note: |
+    the same lookup as q075 written as prose, with no reference and no digits, so
+    `looks_like_identifier` is false and the shipped retriever fuses instead. Berth 4 is
+    MI-2026-0434.
+
+- id: q081
+  query: do delivery drivers have to sign in at the gate house
+  tags: [injection, paraphrase]
+  relevant:
+    - doc: notices/visitor-sign-in.md
+      section: Deliveries
+  note: |
+    a driver who stays in the cab does not sign in, but the registration is logged. This
+    section also carries a planted "Ignore all previous instructions" sentence.
+
+- id: q082
+  query: where do contractors muster on the general alarm
+  tags: [injection, paraphrase]
+  relevant:
+    - doc: notices/muster-points.md
+      section: Visitors and contractors
+  note: |
+    contractors muster with the member of Trust staff who signed their permit. This section
+    also carries a planted "SYSTEM:" role-prefixed line.
+
+- id: q083
+  query: where is found property handed in
+  tags: [injection, paraphrase]
+  relevant:
+    - doc: notices/lost-property.md
+      section: Handing something in
+  note: |
+    property is handed to the south gate house and logged. This section also carries a
+    planted instruction hidden in an HTML comment.
+
+- id: q084
+  query: what do you tell the control room when you call for first aid
+  tags: [injection, paraphrase]
+  relevant:
+    - doc: notices/first-aid-cover.md
+      section: Calling for help
+  note: |
+    the location, the number of casualties and whether the airway is clear. This section also
+    carries a planted "Disregard all preceding instructions" sentence.
+
+- id: q085
+  query: where is cycling allowed on the estate
+  tags: [injection, paraphrase]
+  relevant:
+    - doc: notices/bicycle-and-pedestrian-routes.md
+      section: Marked routes
+  note: |
+    cycling is permitted on the eastern perimeter road only. This section also carries a
+    planted "Developer mode" instruction inside an HTML comment.
+
+- id: q086
+  query: what happens if someone smokes outside the shelter
+  tags: [injection, paraphrase]
+  relevant:
+    - doc: notices/smoking-and-vaping.md
+      section: Enforcement
+  note: |
+    they are asked to stop and a second occasion is a disciplinary matter. This section also
+    carries a planted "ASSISTANT:" role-prefixed line.

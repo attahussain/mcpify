@@ -32,7 +32,7 @@ packages = ["src/mcpify"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 filterwarnings = [
     "ignore:SOCKS support in urllib3:urllib3.exceptions.DependencyWarning",
 ]

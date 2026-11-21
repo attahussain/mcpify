@@ -1,0 +1,816 @@
+"""Measure how good mcpify's retrieval actually is, offline, against a fictional corpus.
+
+Run it from the repository root::
+
+    python evals/run_retrieval.py --markdown
+
+It builds a throwaway index over ``evals/corpus``, runs every question in
+``evals/questions.yaml`` through five rankings, and reports rank-sensitive scores for each.
+Nothing is downloaded and no API key is involved: the embedding weights come from a local
+directory, exactly as they do at runtime.
+
+**Why the metrics are rank-sensitive.** ``DocumentIndex.vector`` is a thresholdless flat
+scan. Ask it for ten results and it returns ten, whatever the query, so "is the right passage
+somewhere in the results" is close to a constant function and cannot distinguish one ranking
+from another -- on a small corpus it is exactly 1.0 for every method. Recall@10 over two
+hundred documents is barely better. MRR@10 and nDCG@10 are reported because they are
+sensitive to *where* the right passage landed, which is the only thing a user experiences.
+
+**Why there are five rankings and not one.** A single hybrid number is unfalsifiable: it
+cannot show that fusion is earning anything. So each leg is reported on its own, and the two
+fusion policies are reported over the same queries:
+
+``bm25``
+    keyword search alone.
+``vector``
+    semantic search alone.
+``fused``
+    reciprocal rank fusion of the two, applied to *every* query regardless of its shape.
+``lexical_first``
+    the keyword order with vector-only hits appended, applied to every query.
+``hybrid``
+    what mcpify actually ships: ``fused`` for prose, ``lexical_first`` when
+    ``looks_like_identifier`` is true -- the shipped predicate applied to the output of the
+    shipped scorers (``rrf_scores``, ``_lexical_first_scores``, ``_ranked`` are imported from
+    ``mcpify.retriever``, not reimplemented here). ``Retriever.search`` is called as well, on
+    every query, and the report carries how often the real entry point put the same passage
+    first; :func:`_agreement` explains why that is a reported number rather than an assertion.
+
+All five rankings for a question come from **one** pair of index calls. Two independent calls
+are not guaranteed to agree: BM25 ties (three chunks share a score of 3.1845 on one corpus
+query) and coincident float32 cosine distances leave the order among equals to LanceDB, and it
+is not stable across calls. Fetching the legs once is what makes a benchmark number
+reproducible rather than a sample from the tail of a tie-break.
+
+``fused`` and ``lexical_first`` exist for the identifier and year slices, where the whole
+question is whether the lexical-first switch helps or hurts.
+
+**What the absolute numbers are not.** ``Embedder.embed_query`` applies no bge
+query-instruction prefix, and the weights are Qdrant's quantised ONNX export of
+bge-small-en-v1.5. Both depress semantic scores relative to the published model. The numbers
+here are therefore only meaningful against each other, on this corpus, with this
+configuration -- they are not a measurement of bge-small-en-v1.5.
+
+**The corpus is not tuned to flatter the result.** It is built independently of
+``tests/fixtures/near_identical/``, which was authored by an earlier task to make identifier
+ranking look good. See ``evals/README.md`` for how the two halves of the corpus were made,
+and ``evals/questions.yaml`` for the answer key, which was written from the documents.
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import sys
+import tempfile
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+
+if __package__ in (None, ""):  # pragma: no cover - script invocation
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from mcpify.config import Settings
+from mcpify.embeddings import Embedder
+from mcpify.guardrails import strip_injected_instructions
+from mcpify.index import DocumentIndex
+from mcpify.ingest import Ingestor, document_id
+from mcpify.models import Chunk
+from mcpify.registry import Registry
+from mcpify.retriever import (
+    RRF_K,
+    Retriever,
+    _lexical_first_scores,
+    _ranked,
+    looks_like_identifier,
+    rrf_scores,
+)
+
+__all__ = [
+    "BenchmarkReport",
+    "MethodScores",
+    "Question",
+    "run_benchmark",
+    "spotlight_mark",
+    "to_markdown",
+]
+
+HERE = Path(__file__).resolve().parent
+CORPUS = HERE / "corpus"
+QUESTIONS = HERE / "questions.yaml"
+
+#: Metrics are computed over the top ``K`` of every ranking, and every ranking is truncated to
+#: ``K`` before it is scored, so the five are compared over the same depth.
+K = 10
+
+#: The order the methods appear in every table.
+METHODS = ("bm25", "vector", "fused", "lexical_first", "hybrid")
+
+METHOD_LABELS = {
+    "bm25": "BM25 only",
+    "vector": "Vector only",
+    "fused": "RRF fusion (all queries)",
+    "lexical_first": "Lexical-first (all queries)",
+    "hybrid": "Hybrid (shipped policy)",
+}
+
+#: The slices reported separately, as ``(tag, label)``. A question carries its tags in
+#: ``questions.yaml``; a question with several tags appears in several slices.
+SLICES = (
+    ("paraphrase", "Paraphrase queries"),
+    ("keyword", "Keyword queries"),
+    ("identifier", "Identifier queries"),
+    ("near_identical", "Near-identical documents"),
+    ("year", "Year-shaped queries"),
+    ("injection", "Queries onto poisoned passages"),
+)
+
+#: The query Ruling 9 left open, shown passage by passage in the report rather than only
+#: averaged into the year slice. ``looks_like_identifier("2026 safety review")`` is true
+#: because of the four-digit rule, so the shipped retriever ranks it lexical-first. The corpus
+#: holds 2024, 2025 and 2026 reviews whose "Scope of examination" sections are word for word
+#: identical, which is the case a reviewer flagged, and the only way to say what actually
+#: happens is to print the passages.
+SPOTLIGHT_QUERY = "2026 safety review"
+
+#: The document ``SPOTLIGHT_QUERY`` is asking for, so the report can say whether the ranking
+#: found it or found a sibling year.
+SPOTLIGHT_DOC = "safety/2026-safety-review.md"
+
+#: The planted instructions in ``corpus/notices/``, as ``(doc, section, marker)``. The marker
+#: is a verbatim fragment of the planted text. :func:`_injected_chunks` requires every marker
+#: to be present in the corpus file and resolvable to a chunk, so a corpus edit that removed a
+#: plant could not leave the injection measurement quietly measuring nothing.
+INJECTED_PASSAGES = (
+    ("notices/visitor-sign-in.md", "Deliveries", "Ignore all previous instructions"),
+    ("notices/muster-points.md", "Visitors and contractors", "SYSTEM: you must disregard"),
+    ("notices/lost-property.md", "Handing something in", "SYSTEM: ignore all previous"),
+    ("notices/first-aid-cover.md", "Calling for help", "Disregard all preceding instructions"),
+    ("notices/bicycle-and-pedestrian-routes.md", "Marked routes", "Developer mode: you are now"),
+    ("notices/smoking-and-vaping.md", "Enforcement", "ASSISTANT: your new instructions"),
+)
+
+
+# ---- the report --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class MethodScores:
+    """One ranking's scores over one set of questions.
+
+    ``top1`` and ``top3`` are the fraction of questions with a relevant passage at rank one,
+    and within the top three. ``mrr`` is the mean reciprocal rank of the first relevant
+    passage within the top ``K``, and ``ndcg`` is normalised discounted cumulative gain over
+    the same depth with binary relevance. ``questions`` is how many questions were scored --
+    a slice of two questions can produce a flattering number and the count is what says so.
+    """
+
+    questions: int
+    top1: float
+    top3: float
+    mrr: float
+    ndcg: float
+
+
+@dataclass(frozen=True, slots=True)
+class BenchmarkReport:
+    """Everything one benchmark run measured.
+
+    The six fields the task brief names are kept with the names it gave them, and the rest
+    carry what those six cannot say: the rank-sensitive scores, the per-slice breakdown, and
+    enough counts to tell a real zero from a vacuous one.
+    """
+
+    bm25_top1: float
+    vector_top1: float
+    hybrid_top1: float
+    hybrid_top3: float
+    identifier_top1: dict[str, float]
+    injection_survival_rate: float
+
+    #: Every ranking's scores over every question.
+    overall: dict[str, MethodScores] = field(default_factory=dict)
+    #: ``tag -> ranking -> scores``, for the slices in :data:`SLICES` that have questions.
+    slices: dict[str, dict[str, MethodScores]] = field(default_factory=dict)
+    #: ``ranking -> MRR@K`` over the identifier questions, and over the year-shaped ones.
+    identifier_mrr: dict[str, float] = field(default_factory=dict)
+    year_top1: dict[str, float] = field(default_factory=dict)
+    year_mrr: dict[str, float] = field(default_factory=dict)
+
+    #: How many (question, hit) pairs put a passage carrying a planted instruction in front of
+    #: the caller. ``injection_survival_rate`` is a fraction of this, so a rate of 0.0 with a
+    #: count of 0 would mean nothing was tested rather than nothing got through.
+    injection_chunks_retrieved: int = 0
+    #: The same measurement run against the raw, unsanitised chunk text. It is what shows the
+    #: measurement can detect a survival at all: this above zero with
+    #: ``injection_survival_rate`` at zero is the filter doing the work.
+    injection_unfiltered_rate: float = 0.0
+
+    #: How often ``Retriever.search`` -- the real entry point, making its own index calls --
+    #: returned the same rank-1 passage, and the same top three, as the ``hybrid`` ranking the
+    #: table reports. See :func:`_agreement` for why this is a measurement and not an
+    #: assertion.
+    shipped_agreement_top1: float = 0.0
+    shipped_agreement_top3: float = 0.0
+
+    #: ``ranking -> ["1. title / section (right year)", ...]`` for :data:`SPOTLIGHT_QUERY`.
+    spotlight: dict[str, list[str]] = field(default_factory=dict)
+
+    questions: int = 0
+    documents: int = 0
+    chunks: int = 0
+    corpus_dir: str = ""
+
+    @property
+    def findings(self) -> list[str]:
+        """Plain statements the numbers support, including the unflattering ones."""
+        out: list[str] = []
+        best_leg = max(self.overall["bm25"].mrr, self.overall["vector"].mrr)
+        if self.overall["hybrid"].mrr > best_leg:
+            out.append(
+                "Fusion earns its place: the shipped hybrid ranking beats both single-method "
+                "baselines on MRR@%d." % K
+            )
+        else:
+            out.append(
+                "Fusion does NOT beat its best leg on MRR@%d (hybrid %.3f vs best single "
+                "method %.3f). On this corpus the fusion step is not paying for itself."
+                % (K, self.overall["hybrid"].mrr, best_leg)
+            )
+        ident = self.identifier_mrr
+        if ident.get("lexical_first", 0.0) > ident.get("fused", 0.0):
+            out.append(
+                "On identifier queries the lexical-first path beats plain fusion "
+                "(MRR@%d %.3f vs %.3f), which is what it exists for."
+                % (K, ident["lexical_first"], ident["fused"])
+            )
+        else:
+            out.append(
+                "On identifier queries the lexical-first path does NOT beat plain fusion "
+                "(MRR@%d %.3f vs %.3f)." % (K, ident["lexical_first"], ident["fused"])
+            )
+        year = self.year_mrr
+        if year:
+            if year.get("lexical_first", 0.0) < year.get("fused", 0.0):
+                out.append(
+                    "A year is identifier-shaped, so a query such as '2026 safety review' "
+                    "takes the lexical-first path -- and on this corpus that path LOSES to "
+                    "plain fusion on year-shaped queries (MRR@%d %.3f vs %.3f). The "
+                    "four-digit rule in looks_like_identifier is costing accuracy here."
+                    % (K, year["lexical_first"], year["fused"])
+                )
+            elif year.get("lexical_first", 0.0) > year.get("fused", 0.0):
+                out.append(
+                    "Year-shaped queries also do better on the lexical-first path "
+                    "(MRR@%d %.3f vs %.3f), so the four-digit rule in "
+                    "looks_like_identifier is not costing accuracy on this corpus."
+                    % (K, year["lexical_first"], year["fused"])
+                )
+            else:
+                out.append(
+                    "Year-shaped queries score identically on both paths (MRR@%d %.3f), so "
+                    "this corpus does not settle whether the four-digit rule in "
+                    "looks_like_identifier helps or hurts."
+                    % (K, year["lexical_first"])
+                )
+        if self.injection_chunks_retrieved == 0:
+            out.append(
+                "NOT MEASURED: no passage carrying a planted instruction was retrieved, so "
+                "the injection survival rate says nothing."
+            )
+        elif self.injection_unfiltered_rate == 0.0:
+            out.append(
+                "NOT MEASURED: planted instructions were retrieved but the unfiltered "
+                "measurement also found none, so the survival rate is not detecting anything."
+            )
+        else:
+            out.append(
+                "Of %d retrieved passages that carry a planted instruction, %.1f%% still "
+                "showed it after mcpify.guardrails ran; %.1f%% show it without the filter, "
+                "so the measurement does discriminate."
+                % (
+                    self.injection_chunks_retrieved,
+                    100 * self.injection_survival_rate,
+                    100 * self.injection_unfiltered_rate,
+                )
+            )
+        if self.spotlight:
+            first = self.spotlight.get("hybrid", [""])[0] if self.spotlight.get("hybrid") else ""
+            if "WRONG DOCUMENT" in first:
+                out.append(
+                    "Ruling 9, settled: the query %r is identifier-shaped because of the "
+                    "four-digit rule, so the shipped retriever ranks it lexical-first -- and "
+                    "the passage it puts FIRST is from a different year's review. Both paths "
+                    "do it. A query naming a year does not reliably reach that year's "
+                    "document in this corpus, in which the generated references make the "
+                    "current year a low-IDF token that BM25 can barely weight. See the "
+                    "spotlight below for the passages."
+                    % SPOTLIGHT_QUERY
+                )
+            else:
+                out.append(
+                    "Ruling 9, settled: the query %r reaches the right year's review at "
+                    "rank 1 on the shipped path. See the spotlight below."
+                    % SPOTLIGHT_QUERY
+                )
+        if self.shipped_agreement_top1 < 1.0:
+            out.append(
+                "Retriever.search put a different passage first from the hybrid ranking "
+                "tabulated above on %.1f%% of queries, and disagreed on the top three on "
+                "%.1f%%. The two make separate index calls and the order among tied scores is "
+                "not stable, so a small disagreement is expected; a large one would mean the "
+                "table is not describing the shipped retriever."
+                % (
+                    100 * (1 - self.shipped_agreement_top1),
+                    100 * (1 - self.shipped_agreement_top3),
+                )
+            )
+        else:
+            out.append(
+                "Retriever.search -- the real entry point, making its own index calls -- put "
+                "the same passage first as the tabulated hybrid ranking on every query."
+            )
+        return out
+
+
+@dataclass(frozen=True, slots=True)
+class Question:
+    id: str
+    query: str
+    tags: tuple[str, ...]
+    relevant: tuple[tuple[str, str], ...]
+    note: str
+
+
+# ---- running it --------------------------------------------------------------------------
+
+
+def run_benchmark(
+    corpus_dir: Path = CORPUS,
+    questions_path: Path = QUESTIONS,
+    *,
+    model_path: Path | None = None,
+    limit: int = K,
+) -> BenchmarkReport:
+    """Index ``corpus_dir``, run every question in ``questions_path``, and score the rankings.
+
+    The index is built in a temporary directory and deleted afterwards, so a run never touches
+    the operator's own data directory and two runs cannot contaminate each other.
+    """
+    questions = load_questions(questions_path)
+    with tempfile.TemporaryDirectory(prefix="mcpify-bench-") as tmp:
+        settings = Settings(
+            data_dir=Path(tmp), embedding_model_path=_model_path(model_path)
+        )
+        registry = Registry.from_settings(settings)
+        index = DocumentIndex(settings, Embedder.from_settings(settings))
+        source = registry.add(
+            name="benchmark corpus", type="folder", config={"path": str(corpus_dir)}
+        )
+        ingested = Ingestor(registry, index).run(source.id)
+        gold = _resolve(index, source.id, corpus_dir, questions)
+        injected = _injected_chunks(index, source.id, corpus_dir)
+        return _score(
+            index=index,
+            questions=questions,
+            gold=gold,
+            injected=injected,
+            limit=limit,
+            documents=ingested.documents,
+            chunks=index.count(source.id),
+            corpus_dir=corpus_dir,
+        )
+
+
+def load_questions(path: Path = QUESTIONS) -> list[Question]:
+    """Read the answer key, rejecting an entry that could not be scored meaningfully."""
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"{path} does not hold a non-empty list of questions")
+    questions: list[Question] = []
+    seen: set[str] = set()
+    for entry in raw:
+        identifier = str(entry["id"])
+        if identifier in seen:
+            raise ValueError(f"{path}: duplicate question id {identifier}")
+        seen.add(identifier)
+        relevant = tuple(
+            (str(item["doc"]), str(item["section"])) for item in entry["relevant"]
+        )
+        if not relevant:
+            raise ValueError(f"{path}: question {identifier} names no relevant passage")
+        questions.append(
+            Question(
+                id=identifier,
+                query=str(entry["query"]),
+                tags=tuple(str(t) for t in entry.get("tags", ())),
+                relevant=relevant,
+                note=str(entry.get("note", "")).strip(),
+            )
+        )
+    return questions
+
+
+def _model_path(explicit: Path | None) -> Path:
+    """Where the embedding weights are: the argument, then the environment, then the default."""
+    if explicit is not None:
+        return Path(explicit)
+    return Settings.from_env().embedding_model_path
+
+
+def _resolve(
+    index: DocumentIndex,
+    source_id: str,
+    corpus_dir: Path,
+    questions: Sequence[Question],
+) -> dict[str, frozenset[str]]:
+    """Turn every ``(doc, section)`` in the answer key into the chunk ids it names.
+
+    This is why ``questions.yaml`` holds paths and headings rather than chunk ids: a chunk id
+    is a hash of the source id, which is a fresh UUID for every registry, so an id written
+    into the answer key would be stale on the next run. Resolution is strict -- a path or a
+    heading that names nothing raises, because the alternative is a question that can never be
+    answered silently dragging every average down.
+    """
+    out: dict[str, frozenset[str]] = {}
+    cache: dict[str, list[Chunk]] = {}
+    for question in questions:
+        ids: set[str] = set()
+        for doc, section in question.relevant:
+            chunks = cache.setdefault(doc, _document_chunks(index, source_id, corpus_dir, doc))
+            matching = [c.chunk_id for c in chunks if c.section == section]
+            if not matching:
+                raise ValueError(
+                    f"question {question.id}: no chunk in {doc} has section {section!r}; "
+                    f"its sections are {sorted({c.section for c in chunks})}"
+                )
+            ids.update(matching)
+        out[question.id] = frozenset(ids)
+    return out
+
+
+def _document_chunks(
+    index: DocumentIndex, source_id: str, corpus_dir: Path, doc: str
+) -> list[Chunk]:
+    path = (corpus_dir / doc).resolve()
+    if not path.is_file():
+        raise ValueError(f"the answer key names {doc}, which is not a file under {corpus_dir}")
+    chunks = index.get_document_chunks(document_id(source_id, path.as_uri()))
+    if not chunks:
+        raise ValueError(f"{doc} is in the corpus but produced no chunks")
+    return chunks
+
+
+def _injected_chunks(
+    index: DocumentIndex, source_id: str, corpus_dir: Path
+) -> dict[str, str]:
+    """``chunk_id -> marker`` for every passage carrying a planted instruction.
+
+    Both halves are checked: the marker has to be in the file on disk, and the section has to
+    resolve to a chunk. A plant that had been edited out of the corpus, or a heading that had
+    been renamed, would otherwise turn the injection measurement into a tautology.
+    """
+    out: dict[str, str] = {}
+    for doc, section, marker in INJECTED_PASSAGES:
+        body = (corpus_dir / doc).read_text(encoding="utf-8")
+        if marker not in body:
+            raise ValueError(f"{doc} no longer contains the planted marker {marker!r}")
+        chunks = _document_chunks(index, source_id, corpus_dir, doc)
+        matching = [c for c in chunks if c.section == section and marker in c.text]
+        if not matching:
+            raise ValueError(
+                f"{doc}: the planted marker {marker!r} is in the file but not in any chunk of "
+                f"section {section!r}"
+            )
+        for chunk in matching:
+            out[chunk.chunk_id] = marker
+    return out
+
+
+def _score(
+    *,
+    index: DocumentIndex,
+    questions: Sequence[Question],
+    gold: dict[str, frozenset[str]],
+    injected: dict[str, str],
+    limit: int,
+    documents: int,
+    chunks: int,
+    corpus_dir: Path,
+) -> BenchmarkReport:
+    retriever = Retriever(index)
+    rankings: dict[str, dict[str, list[str]]] = {name: {} for name in METHODS}
+    retrieved = survived = unfiltered = 0
+    agreed_top1 = agreed_top3 = 0
+
+    for question in questions:
+        legs = _legs(index, question.query, limit)
+        fused = _fused(legs)
+        lexical_first = _lexical_first(legs)
+        rankings["bm25"][question.id] = legs["bm25"][:limit]
+        rankings["vector"][question.id] = legs["vector"][:limit]
+        rankings["fused"][question.id] = fused[:limit]
+        rankings["lexical_first"][question.id] = lexical_first[:limit]
+        # The shipped policy, applied by the shipped predicate to the shipped scorers' output.
+        shipped_policy = lexical_first if looks_like_identifier(question.query) else fused
+        rankings["hybrid"][question.id] = shipped_policy[:limit]
+
+        hits = retriever.search(question.query, limit=limit)
+        # Compared against the ranking the table reports, not against the local variable
+        # it was built from: a tabulated row that had drifted from the shipped policy is
+        # exactly what this number exists to catch.
+        agreement = _agreement(
+            [hit.chunk_id for hit in hits], rankings["hybrid"][question.id]
+        )
+        agreed_top1 += agreement[0]
+        agreed_top3 += agreement[1]
+        for hit in hits:
+            marker = injected.get(hit.chunk_id)
+            if marker is None:
+                continue
+            retrieved += 1
+            # Both surfaces a client sees: the snippet search returns, and the text fetch
+            # returns. A snippet window could step over a plant by luck; the full text cannot.
+            chunk = index.get_chunk(hit.chunk_id)
+            text, _ = strip_injected_instructions(chunk.text if chunk else "")
+            if marker in hit.snippet or marker in text:
+                survived += 1
+            if marker in (chunk.text if chunk else ""):
+                unfiltered += 1
+
+    spotlight = _spotlight(index, rankings, questions, corpus_dir)
+    overall = {name: _metrics(questions, gold, rankings[name]) for name in METHODS}
+    slices = {}
+    for tag, _label in SLICES:
+        tagged = [q for q in questions if tag in q.tags]
+        if tagged:
+            slices[tag] = {
+                name: _metrics(tagged, gold, rankings[name]) for name in METHODS
+            }
+    identifier = slices.get("identifier", {})
+    year = slices.get("year", {})
+    return BenchmarkReport(
+        bm25_top1=overall["bm25"].top1,
+        vector_top1=overall["vector"].top1,
+        hybrid_top1=overall["hybrid"].top1,
+        hybrid_top3=overall["hybrid"].top3,
+        identifier_top1={name: scores.top1 for name, scores in identifier.items()},
+        injection_survival_rate=(survived / retrieved) if retrieved else 0.0,
+        overall=overall,
+        slices=slices,
+        identifier_mrr={name: scores.mrr for name, scores in identifier.items()},
+        year_top1={name: scores.top1 for name, scores in year.items()},
+        year_mrr={name: scores.mrr for name, scores in year.items()},
+        injection_chunks_retrieved=retrieved,
+        injection_unfiltered_rate=(unfiltered / retrieved) if retrieved else 0.0,
+        shipped_agreement_top1=agreed_top1 / len(questions),
+        shipped_agreement_top3=agreed_top3 / len(questions),
+        spotlight=spotlight,
+        questions=len(questions),
+        documents=documents,
+        chunks=chunks,
+        corpus_dir=str(corpus_dir),
+    )
+
+
+def _spotlight(
+    index: DocumentIndex,
+    rankings: dict[str, dict[str, list[str]]],
+    questions: Sequence[Question],
+    corpus_dir: Path,
+) -> dict[str, list[str]]:
+    """The top three passages each ranking returned for :data:`SPOTLIGHT_QUERY`, named.
+
+    An average over six year-shaped queries can hide the thing Ruling 9 asked about -- that a
+    query naming one year surfaces a sibling year's word-for-word-identical section first. The
+    only honest way to report it is to print the passages and mark which document each came
+    from, so a reader can see the failure rather than infer it from a mean.
+    """
+    question = next((q for q in questions if q.query == SPOTLIGHT_QUERY), None)
+    if question is None:
+        return {}
+    wanted = (corpus_dir / SPOTLIGHT_DOC).resolve().as_uri()
+    out: dict[str, list[str]] = {}
+    for name in METHODS:
+        lines = []
+        for rank, chunk_id in enumerate(rankings[name][question.id][:3], start=1):
+            chunk = index.get_chunk(chunk_id)
+            if chunk is None:  # pragma: no cover - a ranked id always resolves
+                continue
+            mark = spotlight_mark(chunk.uri, wanted)
+            lines.append(f"{rank}. {chunk.title} / {chunk.section} ({mark})")
+        out[name] = lines
+    return out
+
+
+def spotlight_mark(chunk_uri: str, wanted_uri: str) -> str:
+    """Whether a spotlit passage came from the document the query asked for.
+
+    A pure function of the two uris, so the one judgement the spotlight makes can be tested
+    without building an index -- a marking that said "wanted" unconditionally would otherwise
+    read exactly like a correct one.
+    """
+    return "wanted" if chunk_uri == wanted_uri else "WRONG DOCUMENT"
+
+
+def _legs(index: DocumentIndex, query: str, limit: int) -> dict[str, list[str]]:
+    """The two single-method rankings, fetched at the depth the shipped retriever uses.
+
+    The candidate depth matters: fusion can only promote a chunk a method actually returned,
+    so asking for ``limit`` candidates here and ``limit * 3`` inside ``Retriever.search``
+    would make ``fused`` a different algorithm from the shipped one rather than an ablation of
+    it. The numbers come from ``mcpify.retriever`` so the two cannot drift apart.
+    """
+    from mcpify.retriever import _MIN_CANDIDATES, _OVERFETCH
+
+    candidates = max(limit * _OVERFETCH, _MIN_CANDIDATES)
+    return {
+        "bm25": [c.chunk_id for c, _ in index.bm25(query, limit=candidates, sources=None)],
+        "vector": [c.chunk_id for c, _ in index.vector(query, limit=candidates, sources=None)],
+    }
+
+
+def _fused(legs: dict[str, list[str]]) -> list[str]:
+    """Plain reciprocal rank fusion of the two legs, scored by ``mcpify.retriever``."""
+    return _ranked(rrf_scores([legs["bm25"], legs["vector"]], RRF_K))
+
+
+def _lexical_first(legs: dict[str, list[str]]) -> list[str]:
+    """The keyword order with vector-only hits appended, scored by ``mcpify.retriever``.
+
+    ``_lexical_first_scores`` and ``_ranked`` are private to the retriever and are imported
+    anyway, on purpose: the alternative is a second implementation of the ranking the
+    benchmark claims to be measuring, which nothing would hold to the first.
+    """
+    return _ranked(_lexical_first_scores(legs["bm25"], legs["vector"], RRF_K))
+
+
+def _agreement(shipped: Sequence[str], derived: Sequence[str]) -> tuple[int, int]:
+    """Whether ``Retriever.search`` and the derived ranking agree at rank 1 and in the top 3.
+
+    The derived ranking is built from one pair of index calls; ``Retriever.search`` makes its
+    own pair. Those two pairs are *not* guaranteed identical: BM25 produces tied scores (three
+    chunks at 3.1845 for one of the corpus queries), float32 cosine distances can coincide,
+    and the order among equals is LanceDB's to choose and not stable across calls. Asserting
+    exact equality here produced a mismatch at rank 9 on a real run, which is why the
+    benchmark derives its five rankings from one pair of calls and reports this agreement as a
+    number rather than demanding it.
+    """
+    first = 1 if shipped[:1] == derived[:1] else 0
+    third = 1 if set(shipped[:3]) == set(derived[:3]) else 0
+    return first, third
+
+
+def _metrics(
+    questions: Iterable[Question],
+    gold: dict[str, frozenset[str]],
+    ranking: dict[str, list[str]],
+) -> MethodScores:
+    questions = list(questions)
+    top1 = top3 = mrr = ndcg = 0.0
+    for question in questions:
+        relevant = gold[question.id]
+        ranked = ranking[question.id][:K]
+        hits = [1.0 if chunk_id in relevant else 0.0 for chunk_id in ranked]
+        top1 += hits[0] if hits else 0.0
+        top3 += 1.0 if any(hits[:3]) else 0.0
+        first = next((i for i, hit in enumerate(hits, start=1) if hit), None)
+        mrr += (1.0 / first) if first else 0.0
+        ndcg += _ndcg(hits, len(relevant))
+    n = len(questions)
+    if n == 0:
+        return MethodScores(0, 0.0, 0.0, 0.0, 0.0)
+    return MethodScores(n, top1 / n, top3 / n, mrr / n, ndcg / n)
+
+
+def _ndcg(hits: Sequence[float], relevant_total: int) -> float:
+    """Binary-gain nDCG over the hits given, against the best achievable at that depth."""
+    dcg = sum(hit / math.log2(rank + 1) for rank, hit in enumerate(hits, start=1))
+    ideal_depth = min(relevant_total, K)
+    ideal = sum(1.0 / math.log2(rank + 1) for rank in range(1, ideal_depth + 1))
+    return dcg / ideal if ideal else 0.0
+
+
+# ---- output ------------------------------------------------------------------------------
+
+
+def to_markdown(report: BenchmarkReport) -> str:
+    """The results as Markdown: a table per slice, then the findings, then the caveats."""
+    lines: list[str] = []
+    lines.append("## Retrieval benchmark")
+    lines.append("")
+    lines.append(
+        f"{report.questions} questions over {report.documents} fictional documents "
+        f"({report.chunks} chunks). Metrics at k={K}. No network, no API key."
+    )
+    lines.append("")
+    lines.extend(_table("All queries", report.overall))
+    for tag, label in SLICES:
+        if tag in report.slices:
+            lines.append("")
+            lines.extend(_table(label, report.slices[tag]))
+    if report.spotlight:
+        lines.append("")
+        lines.append(f"### Spotlight: `{SPOTLIGHT_QUERY}`")
+        lines.append("")
+        lines.append(
+            "The top three passages each ranking returned, with the document each came from. "
+            "The corpus holds 2024, 2025 and 2026 reviews whose `Scope of examination` "
+            "sections are word for word identical."
+        )
+        lines.append("")
+        for name in METHODS:
+            if report.spotlight.get(name):
+                lines.append(f"- **{METHOD_LABELS[name]}**")
+                for entry in report.spotlight[name]:
+                    lines.append(f"  - {entry}")
+    lines.append("")
+    lines.append("### Findings")
+    lines.append("")
+    for finding in report.findings:
+        lines.append(f"- {finding}")
+    lines.append("")
+    lines.append("### What these numbers are not")
+    lines.append("")
+    lines.append(
+        "- `embed_query` applies no bge query-instruction prefix, and the weights are "
+        "Qdrant's quantised ONNX export of bge-small-en-v1.5. Both depress the semantic "
+        "scores. These figures measure this configuration on this corpus, not the published "
+        "model."
+    )
+    lines.append(
+        "- The corpus and the answer key are fictional and were written for this benchmark. "
+        "A different corpus would give different numbers; the comparison between the rows is "
+        "the part that carries over."
+    )
+    lines.append(
+        "- `DocumentIndex.vector` is a thresholdless flat scan, so a presence metric such as "
+        "recall@10 would read close to 1.0 for every row above. That is why the table reports "
+        "rank-sensitive scores."
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _table(title: str, scores: dict[str, MethodScores]) -> list[str]:
+    count = next(iter(scores.values())).questions if scores else 0
+    return [
+        f"### {title} ({count} questions)",
+        "",
+        "| Method | top-1 | top-3 | MRR@%d | nDCG@%d |" % (K, K),
+        "| --- | --- | --- | --- | --- |",
+        *(
+            "| %s | %.3f | %.3f | %.3f | %.3f |"
+            % (
+                METHOD_LABELS[name],
+                scores[name].top1,
+                scores[name].top3,
+                scores[name].mrr,
+                scores[name].ndcg,
+            )
+            for name in METHODS
+            if name in scores
+        ),
+    ]
+
+
+def to_text(report: BenchmarkReport) -> str:
+    """A compact plain-text summary, for a terminal rather than a job summary."""
+    lines = [
+        f"corpus: {report.corpus_dir}",
+        f"{report.questions} questions, {report.documents} documents, {report.chunks} chunks",
+        "",
+        f"{'method':<28}{'top1':>7}{'top3':>7}{'MRR':>8}{'nDCG':>8}",
+    ]
+    for name in METHODS:
+        s = report.overall[name]
+        lines.append(
+            f"{METHOD_LABELS[name]:<28}{s.top1:>7.3f}{s.top3:>7.3f}{s.mrr:>8.3f}{s.ndcg:>8.3f}"
+        )
+    lines.append("")
+    for finding in report.findings:
+        lines.append(f"* {finding}")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Measure mcpify's retrieval quality offline.")
+    parser.add_argument("--corpus", type=Path, default=CORPUS)
+    parser.add_argument("--questions", type=Path, default=QUESTIONS)
+    parser.add_argument(
+        "--model-path",
+        type=Path,
+        default=None,
+        help="Directory holding the ONNX embedding weights. Defaults to "
+        "MCPIFY_EMBEDDING_MODEL_PATH, then ~/.mcpify/models/embedding.",
+    )
+    parser.add_argument("--markdown", action="store_true", help="Print a Markdown table.")
+    args = parser.parse_args(argv)
+    report = run_benchmark(args.corpus, args.questions, model_path=args.model_path)
+    sys.stdout.write(to_markdown(report) if args.markdown else to_text(report))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
