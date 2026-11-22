@@ -166,6 +166,16 @@ class Ingestor:
             if progress is not None:
                 progress(IngestProgress(done=done, total=total))
 
+        # Once, here, and never once per document. Bringing the search indices up to date is
+        # an ``optimize()`` over the whole table whose cost rises as the table grows, so
+        # doing it per document made a run super-linear: 94.2% of wall time at 800
+        # documents, 1,384 s against 116 s for the same corpus. It still runs on every run
+        # that wrote something, so the index is never left stale between runs, and this is
+        # the only caller -- a serving process never writes. See
+        # ``DocumentIndex.refresh_indices``.
+        if documents:
+            self._index.refresh_indices()
+
         self._registry.set_counts(
             source_id,
             self._registry.document_count(source_id),

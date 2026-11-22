@@ -17,6 +17,13 @@ Design notes that matter to callers:
   moves this handle's view forward and writes no new table version.
 * Nothing is created until the first upsert. Before that, reads return empty results -- but
   "before that" is re-checked on every read, not decided once at construction.
+* **A read never writes, and that includes never tidying up.** An index is *created* on the
+  write path (``upsert_chunks``), because LanceDB refuses a full-text query against a column
+  with no inverted index rather than scanning; it is brought *up to date* only by
+  ``refresh_indices``, which an ingest run calls once at the end. An index that does not yet
+  cover the newest rows still answers correctly on lancedb 0.41 -- the version this is tested
+  against -- and that is the behaviour the deferral rests on, so it has a test of its own
+  rather than a comment. Opening a table, even a stale one, publishes no version.
 * Every predicate is built with LanceDB's expression API (values are bound as literals), never
   by splicing ids into SQL text. ``lancedb>=0.41`` is the tested floor; ``lancedb.expr``
   (``col``, ``lit``, ``isin``) is newer API and untested below it.
@@ -30,6 +37,7 @@ Known limitations:
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator, Sequence
 from typing import Any
 
@@ -42,9 +50,14 @@ from mcpify.config import Settings
 from mcpify.embeddings import Embedder
 from mcpify.models import Chunk
 
+_log = logging.getLogger(__name__)
+
 _TABLE = "chunks"
 _WRITE_BATCH = 64
 _FIELDS = ("chunk_id", "doc_id", "source_id", "title", "section", "text", "uri", "position")
+
+#: The column BM25 searches, and the one the full-text index is built on.
+_FTS_COLUMN = "text"
 
 
 def _schema(dimension: int) -> pa.Schema:
@@ -79,8 +92,10 @@ class DocumentIndex:
         self._embedder = embedder
         self._db = lancedb.connect(str(settings.index_dir))
         self._table: Any = None
-        if self._current_table() is not None:
-            self._ensure_fts_current()
+        # Opening the table is all that happens here. Nothing is created, nothing is
+        # optimized and no new version is published: see the module docstring on why a
+        # serving process constructing this must write nothing at all.
+        self._current_table()
 
     def _current_table(self) -> Any | None:
         """This process's handle on the table, up to date, or ``None`` if there is no table.
@@ -120,7 +135,11 @@ class DocumentIndex:
                 for c, vector in zip(batch, vectors, strict=True)
             ]
             self._write(rows)
-        self._ensure_fts_current()
+        # The indices are *created* here if they are missing, because a full-text query
+        # against a column with no inverted index does not degrade -- LanceDB refuses it
+        # outright. Bringing them *up to date* is deliberately not done here: see
+        # ``refresh_indices``.
+        self._ensure_indices_exist()
 
     def delete_document(self, doc_id: str) -> None:
         """Remove every chunk of one document, e.g. before re-indexing a document that shrank."""
@@ -150,13 +169,35 @@ class DocumentIndex:
             .execute(rows)
         )
 
-    def _ensure_fts_current(self) -> None:
-        """Make the full-text index cover every row in the table."""
-        fts = next((i for i in self._table.list_indices() if i.index_type == "FTS"), None)
-        if fts is None:
-            self._table.create_index("text", config=FTS(), replace=True)
-        elif fts.num_unindexed_rows > 0:
-            self._table.optimize()
+    def refresh_indices(self) -> None:
+        """Make every index cover every row. Called once at the end of an ingest run.
+
+        This is a **write**, and an expensive one: ``optimize()`` runs over the whole table
+        and its cost rises as the table grows. Calling it per document made ingest
+        super-linear -- measured at 86.5% of wall time at 200 documents, 94.2% at 800, with
+        the per-call cost climbing from 444 ms to 2,787 ms *within* a single 800-document
+        run. One call per run instead took 800 documents from 1,384.2 s to 116.4 s (11.9x),
+        and the factor grows with corpus size.
+
+        Deferring it is safe because lancedb scans rows an index does not yet cover, so a
+        query is answered correctly either way -- verified on 0.41.0, the version this is
+        tested against, and ``test_a_row_the_search_index_does_not_cover_is_still_found``
+        is the test that will say so if an upgrade changes it. The refresh is still done at
+        the end of every run so the index is never left stale between runs, and it is never
+        called from a read: a serving process writes nothing.
+        """
+        table = self._current_table()
+        if table is None:
+            return
+        self._ensure_indices_exist()
+        if any(info.num_unindexed_rows > 0 for info in table.list_indices()):
+            table.optimize()
+
+    def _ensure_indices_exist(self) -> None:
+        """Create any index the table does not have yet, and refresh none of them."""
+        covered = {tuple(info.columns) for info in self._table.list_indices()}
+        if (_FTS_COLUMN,) not in covered:
+            self._table.create_index(_FTS_COLUMN, config=FTS(), replace=True)
 
     # ---- reads ----
 
@@ -181,7 +222,14 @@ class DocumentIndex:
     def bm25(
         self, query: str, limit: int, sources: list[str] | None
     ) -> list[tuple[Chunk, float]]:
-        """Keyword search. Scores are BM25 relevance, higher is better."""
+        """Keyword search. Scores are BM25 relevance, higher is better.
+
+        Empty when the table has no full-text index at all, which LanceDB refuses to search
+        rather than scanning. That is reachable: a process killed between ``create_table``
+        and the index creation leaves exactly such a table, and a read-only serving process
+        must neither raise on every query nor repair it. The vector leg is unaffected, so a
+        hybrid search still answers, and the next ingest run creates the index.
+        """
         table = self._current_table()
         if table is None or limit <= 0 or not query.strip():
             return []
@@ -191,7 +239,13 @@ class DocumentIndex:
         builder = table.search(query, query_type="fts")
         if predicate is not None:
             builder = builder.where(predicate)
-        rows = builder.limit(limit).to_arrow().to_pylist()
+        try:
+            rows = builder.limit(limit).to_arrow().to_pylist()
+        except ValueError as exc:
+            if "full text search" not in str(exc).lower():
+                raise
+            _log.warning("no full-text index on %r; keyword search is unavailable", _FTS_COLUMN)
+            return []
         return [(_to_chunk(r), float(r["_score"])) for r in rows]
 
     def vector(

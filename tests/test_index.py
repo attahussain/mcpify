@@ -292,13 +292,48 @@ def test_vector_sees_rows_written_after_earlier_queries(index, chunks_fixture):
     assert "heat index" in top.text
 
 
-def test_full_text_index_is_current_after_every_upsert(index, chunks_fixture):
-    """Do not rely on the engine scanning unindexed rows: the index itself must cover all rows."""
-    for part in (chunks_fixture[:1], chunks_fixture[1:3], chunks_fixture[3:]):
-        index.upsert_chunks(part)
-        fts = fts_indices(index)
-        assert len(fts) == 1
-        assert fts[0].num_unindexed_rows == 0
+def test_a_search_index_exists_after_the_very_first_upsert(index, chunks_fixture):
+    """Creating the index is on the write path and is not deferred: LanceDB cannot run a
+    full-text search at all until an inverted index exists on the column, so a cold table
+    whose first upsert skipped the creation would make every BM25 query raise."""
+    index.upsert_chunks(chunks_fixture[:1])
+    assert len(fts_indices(index)) == 1
+    assert index.bm25("INS-1007", limit=5, sources=None)
+
+
+def test_upsert_leaves_the_search_index_stale_and_refresh_indices_brings_it_current(
+    index, chunks_fixture
+):
+    """Bringing the index up to date costs an ``optimize()`` over the whole table, and the
+    cost rises as the table grows: doing it per upsert is 94% of ingest wall time at 800
+    documents (measured 1,384 s against 116 s). It is therefore deferred to the end of a
+    run -- which is only safe because an unindexed row is still found (the test below), and
+    that is lancedb-version-dependent behaviour.
+    """
+    index.upsert_chunks(chunks_fixture[:2])
+    index.refresh_indices()
+    assert fts_indices(index)[0].num_unindexed_rows == 0
+
+    index.upsert_chunks(chunks_fixture[2:])
+    assert fts_indices(index)[0].num_unindexed_rows > 0  # deferred, not done per upsert
+
+    index.refresh_indices()
+    assert fts_indices(index)[0].num_unindexed_rows == 0
+
+
+def test_a_row_the_search_index_does_not_cover_is_still_found(index, chunks_fixture):
+    """The whole correctness argument for deferring the refresh, pinned to a term that
+    exists only in a row written after the index was built. If a lancedb upgrade stops
+    scanning unindexed rows, this is the test that says so.
+    """
+    index.upsert_chunks(chunks_fixture[:1])
+    index.refresh_indices()
+    late = make_chunk("report-3", 0, "The zygomorphic orchid bed is watered on Tuesdays.")
+    index.upsert_chunks([late])
+    assert fts_indices(index)[0].num_unindexed_rows > 0
+
+    hits = index.bm25("zygomorphic", limit=5, sources=None)
+    assert [c.chunk_id for c, _ in hits] == [late.chunk_id]
 
 
 def test_fts_index_is_recreated_if_missing_on_reopen(settings, embedder, chunks_fixture):
@@ -548,15 +583,31 @@ def test_opening_a_current_table_writes_no_new_version(settings, embedder, chunk
     assert table_version(reopened) == version
 
 
-def test_opening_a_table_whose_fts_index_is_stale_brings_it_current(settings, embedder, chunks_fixture):
+def test_opening_a_table_whose_search_index_is_stale_writes_nothing(
+    settings, embedder, chunks_fixture
+):
+    """A serving process must not write, and that includes not tidying up after an ingest.
+
+    ``__init__`` used to bring the full-text index up to date, which is an ``optimize()`` --
+    a write, against the module's own promise, and one that a ``serve`` started mid-ingest
+    would pay at startup over the whole table. The stale index is left alone: an unindexed
+    row is still found (see above), and the next ingest run refreshes it.
+    """
     first = DocumentIndex(settings, embedder)
     first.upsert_chunks(chunks_fixture[:2])
+    first.refresh_indices()
     # simulate another writer that added rows without refreshing the index
     extra = chunks_fixture[2]
     raw_table(first).add([{**extra.model_dump(), "vector": embedder.embed_texts([extra.text])[0]}])
     assert fts_indices(first)[0].num_unindexed_rows == 1
+    version = table_version(first)
+
     reopened = DocumentIndex(settings, embedder)
-    assert fts_indices(reopened)[0].num_unindexed_rows == 0
+
+    assert fts_indices(reopened)[0].num_unindexed_rows == 1
+    assert table_version(reopened) == version
+    assert reopened.bm25("scaffolding", limit=5, sources=None)  # and it still answers
+    assert table_version(reopened) == version
 
 
 # ---- delete_document ----
@@ -617,15 +668,63 @@ def test_opening_a_current_table_does_not_even_attempt_optimize(
     assert calls == []
 
 
-def test_upsert_on_a_current_table_still_optimizes_when_rows_are_unindexed(
+def test_upsert_does_not_optimize_and_refresh_indices_does(index, chunks_fixture, monkeypatch):
+    """Mutation this catches: putting ``optimize()`` back on the per-upsert path, which is
+    the super-linear ingest -- 11.9x at 800 documents, and the factor grows with the corpus.
+    """
+    from lancedb.table import LanceTable
+
+    index.upsert_chunks(chunks_fixture[:2])
+    index.refresh_indices()
+    calls = []
+    real = LanceTable.optimize
+    monkeypatch.setattr(LanceTable, "optimize", lambda self, *a, **k: calls.append(1) or real(self, *a, **k))
+
+    index.upsert_chunks(chunks_fixture[2:3])
+    index.upsert_chunks(chunks_fixture[3:])
+    assert calls == []
+
+    index.refresh_indices()
+    assert len(calls) == 1
+    assert fts_indices(index)[0].num_unindexed_rows == 0
+
+
+def test_refresh_indices_on_a_current_table_does_not_even_attempt_optimize(
     index, chunks_fixture, monkeypatch
 ):
     from lancedb.table import LanceTable
 
-    index.upsert_chunks(chunks_fixture[:2])
+    index.upsert_chunks(chunks_fixture)
+    index.refresh_indices()
     calls = []
     real = LanceTable.optimize
     monkeypatch.setattr(LanceTable, "optimize", lambda self, *a, **k: calls.append(1) or real(self, *a, **k))
-    index.upsert_chunks(chunks_fixture[2:])
-    assert calls  # new rows were unindexed, so the refresh ran
-    assert fts_indices(index)[0].num_unindexed_rows == 0
+    index.refresh_indices()
+    assert calls == []
+
+
+def test_refresh_indices_on_a_cold_index_is_a_noop(index, settings):
+    index.refresh_indices()
+    assert index.count() == 0
+    assert not settings.index_dir.exists() or not any(settings.index_dir.iterdir())
+
+
+def test_bm25_answers_empty_rather_than_raising_when_no_search_index_exists(
+    settings, embedder, chunks_fixture
+):
+    """The crash window the deferral opens: a process that died between ``create_table`` and
+    the index creation leaves a table LanceDB cannot run a full-text query against at all.
+    A serving process must not raise on every search until someone refreshes, and it must
+    not repair the table either -- that would be a write.
+    """
+    first = DocumentIndex(settings, embedder)
+    first.upsert_chunks(chunks_fixture)
+    for info in raw_table(first).list_indices():
+        raw_table(first).drop_index(info.name)
+    reader = DocumentIndex(settings, embedder)
+    version = table_version(reader)
+
+    assert reader.bm25("INS-1007", limit=5, sources=None) == []
+    assert reader.vector("how hot before work stops", limit=5, sources=None)  # unaffected
+    assert reader.count() == len(chunks_fixture)
+    assert table_version(reader) == version

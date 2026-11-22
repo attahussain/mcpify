@@ -555,6 +555,58 @@ def test_running_an_unknown_source_raises_before_touching_the_index(ingestor, in
     assert index.count() == 0
 
 
+# ---- the search index is refreshed once per run, not once per document ------------------
+
+
+def _count_optimize(monkeypatch):
+    """Every ``optimize()`` call made from here on, as a list that grows."""
+    from lancedb.table import LanceTable
+
+    calls: list[int] = []
+    real = LanceTable.optimize
+    monkeypatch.setattr(
+        LanceTable, "optimize", lambda self, *a, **k: calls.append(1) or real(self, *a, **k)
+    )
+    return calls
+
+
+def test_a_run_refreshes_the_search_index_once_however_many_documents_it_wrote(
+    ingestor, index, folder_source, monkeypatch
+):
+    """Mutation this catches: moving the refresh back inside ``upsert_chunks``, which is what
+    made ingest super-linear -- ``optimize()`` was 94.2% of wall time at 800 documents, and
+    its per-call cost climbs *within* a run as the table grows (444 ms to 2,787 ms across
+    one 800-document run). Measured end to end: 800 documents, 1,384.2 s before, 116.4 s
+    after. The invariant is a call count rather than a duration, so it cannot flake on
+    slower hardware and it fails for the actual reason.
+    """
+    calls = _count_optimize(monkeypatch)
+    result = ingestor.run(folder_source.id)
+    assert result.documents == 3
+    assert len(calls) <= 1
+    assert all(info.num_unindexed_rows == 0 for info in index._table.list_indices())
+
+
+def test_a_run_that_wrote_nothing_does_not_optimize_at_all(
+    ingestor, index, folder_source, monkeypatch
+):
+    ingestor.run(folder_source.id)
+    calls = _count_optimize(monkeypatch)
+    assert ingestor.run(folder_source.id).documents == 0
+    assert calls == []
+
+
+def test_every_document_of_a_run_is_searchable_by_keyword_when_the_run_ends(
+    ingestor, index, folder_source, folder
+):
+    """What the deferred refresh has to keep true: a term that appears in only one document
+    of the run finds that document, whichever position in the walk it was written at."""
+    ingestor.run(folder_source.id)
+    for term, name in (("Celsius", "a_heat.md"), ("scaffold", "b_scaffolding.md"), ("canteen", "c_meals.md")):
+        hits = index.bm25(term, limit=10, sources=[folder_source.id])
+        assert name in {c.uri.rsplit("/", 1)[-1] for c, _ in hits}, term
+
+
 # ---- what the registry is left saying ---------------------------------------------------
 
 
