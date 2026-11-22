@@ -94,10 +94,20 @@ def _folder(path: Path, **files: str) -> Path:
 
 
 def _stack(data_dir: Path, model_dir: Path, embedder: Embedder):
+    """The server's objects, plus a *separate* index handle for the ingest to write through.
+
+    Deliberately not one ``DocumentIndex`` shared by both. A serving process and an ingest
+    are two processes with two handles over one directory, and a LanceDB handle pins a
+    dataset version: handing the ingestor the server's own object hides every staleness
+    defect there is, because the write and the read go through the same open table. Every
+    fixture below that indexes anything writes through ``writer`` and reads through
+    ``index``, so the handle boundary is crossed in every test in this file.
+    """
     settings = Settings(data_dir=data_dir, embedding_model_path=model_dir)
     registry = Registry.from_settings(settings)
     index = DocumentIndex(settings, embedder)
-    return registry, index, Retriever(index)
+    writer = DocumentIndex(settings, embedder)
+    return registry, index, Retriever(index), writer
 
 
 @pytest.fixture
@@ -121,8 +131,14 @@ def retriever(stack):
 
 
 @pytest.fixture
-def ingestor(registry, index):
-    return Ingestor(registry, index)
+def writer(stack):
+    """The index handle an ingest writes through -- never the one the server reads through."""
+    return stack[3]
+
+
+@pytest.fixture
+def ingestor(registry, writer):
+    return Ingestor(registry, writer)
 
 
 @pytest.fixture
@@ -157,7 +173,7 @@ async def mcp_client(server):
 @pytest.fixture
 async def mcp_client_empty(tmp_path, model_dir, embedder):
     """A server over a registry with no sources and an index with no table at all."""
-    registry, index, retriever = _stack(tmp_path / "empty", model_dir, embedder)
+    registry, index, retriever, _writer = _stack(tmp_path / "empty", model_dir, embedder)
     async with Client(build_server(registry, retriever, index)) as client:
         yield ToolClient(client)
 
@@ -573,6 +589,93 @@ async def test_fetch_of_an_unknown_id_is_an_answer_and_not_an_error_result(
 async def test_fetch_on_an_empty_index_is_not_found(mcp_client_empty):
     # Review Focus 5: an index with no table at all, not merely an empty one.
     assert (await mcp_client_empty.call("fetch", id="anything"))["error"] == "not_found"
+
+
+# ---- a running server sees an ingest that happens after it started ----------------------
+#
+# The two Critical defects this block pins. Both were invisible to a green suite because the
+# ingestor and the server shared one ``DocumentIndex``; here they do not (see ``_stack``).
+
+
+async def test_a_running_server_answers_from_a_document_added_after_it_started(
+    mcp_client, registry, ingestor, tmp_path
+):
+    """A client holds this server open for a whole session. An ingest in a terminal must
+    become visible to it, not at the next restart."""
+    folder = _folder(tmp_path / "later", a_heat__md=HEAT)
+    source = registry.add(name="Later", type="folder", config={"path": str(folder)})
+    ingestor.run(source.id)
+    # The server has now answered once against the one-document index, which is what pins
+    # the handle at that version.
+    assert _hit_for(
+        (await mcp_client.call("search", query="heat index"))["results"],
+        _uri(folder, "a_heat.md"),
+    )
+
+    _folder(folder, b_scaffolding__md=SCAFFOLD)
+    ingestor.run(source.id)
+
+    uri = _uri(folder, "b_scaffolding.md")
+    hit = _hit_for((await mcp_client.call("search", query="scaffold tower inspection"))["results"], uri)
+    assert "scaffold" in hit["snippet"].lower()
+    fetched = await mcp_client.call("fetch", id=hit["chunk_id"])
+    assert "competent person" in fetched["text"]
+
+
+async def test_a_running_server_stops_quoting_text_an_ingest_has_replaced(
+    mcp_client, registry, ingestor, tmp_path
+):
+    """The failure the product exists to prevent: the deleted sentence quoted as current."""
+    folder = _folder(tmp_path / "edited", a_heat__md=HEAT)
+    source = registry.add(name="Edited", type="folder", config={"path": str(folder)})
+    ingestor.run(source.id)
+    uri = _uri(folder, "a_heat.md")
+    before = _hit_for((await mcp_client.call("search", query="heat index"))["results"], uri)
+    assert "thirty-eight" in (await mcp_client.call("fetch", id=before["chunk_id"]))["text"]
+
+    _folder(folder, a_heat__md=HEAT.replace("thirty-eight", "forty-one"))
+    ingestor.run(source.id)
+
+    after = _hit_for((await mcp_client.call("search", query="heat index"))["results"], uri)
+    text = (await mcp_client.call("fetch", id=after["chunk_id"]))["text"]
+    assert "forty-one" in text
+    assert "thirty-eight" not in text
+    doc_id = document_id(source.id, uri)
+    whole = await mcp_client.call("fetch", id=doc_id)
+    assert "thirty-eight" not in " ".join(c["text"] for c in whole["chunks"])
+
+
+async def test_a_server_started_before_the_first_refresh_answers_once_it_has_run(
+    mcp_client, registry, ingestor, tmp_path
+):
+    """The likely first run: install, point a client at ``serve``, then ``refresh``. The
+    client holds the stdio server for the whole session, so an index that never appears
+    never appears."""
+    assert (await mcp_client.call("search", query="heat"))["results"] == []
+    assert (await mcp_client.call("fetch", id="0" * 32))["error"] == "not_found"
+
+    folder = _folder(tmp_path / "firstrun", a_heat__md=HEAT)
+    source = registry.add(name="First run", type="folder", config={"path": str(folder)})
+    ingestor.run(source.id)
+
+    uri = _uri(folder, "a_heat.md")
+    hit = _hit_for((await mcp_client.call("search", query="heat index"))["results"], uri)
+    assert (await mcp_client.call("fetch", id=hit["chunk_id"]))["text"]
+    assert (await mcp_client.call("list_sources"))["sources"][0]["chunk_count"] > 0
+
+
+async def test_a_running_server_stops_returning_a_source_that_was_removed(
+    mcp_client, registry, ingestor, writer, indexed_source, indexed_folder
+):
+    uri = _uri(indexed_folder, "a_heat.md")
+    assert _hit_for((await mcp_client.call("search", query="heat index"))["results"], uri)
+
+    writer.delete_source(indexed_source.id)
+    registry.remove(indexed_source.id)
+
+    answer = await mcp_client.call("search", query="heat index")
+    assert answer["results"] == []
+    assert (await mcp_client.call("list_sources"))["sources"] == []
 
 
 # ---- a serving process does not write ---------------------------------------------------

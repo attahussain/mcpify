@@ -453,6 +453,85 @@ def test_vector_applies_the_source_filter_before_the_limit(index):
     assert [c.source_id for c, _ in hits] == ["cold"]
 
 
+# ---- a second handle over the same directory (a concurrent ingest) ----
+#
+# Every test in this block writes through one ``DocumentIndex`` and reads through another,
+# constructed *before* the write. That is the shape of the real failure: ``mcpify serve``
+# opens the table once and an ingest in another process writes to it afterwards. A LanceDB
+# table handle pins a dataset version, so a reader that does not bring its handle up to date
+# answers from the index as it was when it opened -- quoting text that has been replaced and
+# unable to see documents that have been added, with nothing to say so.
+
+
+def test_a_reader_sees_rows_a_second_instance_wrote_after_it_opened(settings, embedder, chunk):
+    writer = DocumentIndex(settings, embedder)
+    writer.upsert_chunks([chunk])
+    reader = DocumentIndex(settings, embedder)  # opened while the table held one chunk
+    assert reader.count() == 1
+
+    added = make_chunk("report-9", 0, "The quokka enclosure gate is locked at dusk.")
+    writer.upsert_chunks([added])
+
+    assert reader.count() == 2
+    assert reader.count("s1") == 2
+    assert reader.get_chunk(added.chunk_id) == added
+    assert reader.get_document_chunks("report-9") == [added]
+    assert [c.chunk_id for c, _ in reader.bm25("quokka", limit=5, sources=None)] == [
+        added.chunk_id
+    ]
+    assert added.chunk_id in {c.chunk_id for c, _ in reader.vector("quokka", limit=5, sources=None)}
+
+
+def test_a_reader_stops_returning_text_a_second_instance_has_replaced(settings, embedder):
+    """The worst form of the defect: the old text is quoted back as current."""
+    old = make_chunk("doc", 0, "the pump runs at low pressure")
+    new = make_chunk("doc", 0, "the compressor runs at high temperature")
+    writer = DocumentIndex(settings, embedder)
+    writer.upsert_chunks([old])
+    reader = DocumentIndex(settings, embedder)
+    assert reader.get_chunk(old.chunk_id).text == old.text
+
+    writer.upsert_chunks([new])
+
+    assert reader.get_chunk(old.chunk_id).text == new.text
+    assert reader.bm25("pump", limit=5, sources=None) == []
+    assert [c.text for c, _ in reader.bm25("compressor", limit=5, sources=None)] == [new.text]
+
+
+def test_a_reader_sees_a_delete_a_second_instance_made(settings, embedder, chunks_two_sources):
+    writer = DocumentIndex(settings, embedder)
+    writer.upsert_chunks(chunks_two_sources)
+    reader = DocumentIndex(settings, embedder)
+    assert reader.count() == 4
+
+    writer.delete_source("s1")
+
+    assert reader.count() == 4 - 2
+    assert {c.source_id for c, _ in reader.bm25("alpha", limit=10, sources=None)} == {"s2"}
+    writer.delete_document("doc-b")
+    assert reader.count() == 0
+    assert reader.get_document_chunks("doc-b") == []
+
+
+def test_a_reader_opened_before_the_first_write_sees_the_table_when_it_appears(
+    settings, embedder, chunk
+):
+    """``serve`` started before the first ``refresh``: there is no table at all when the
+    reader opens, and a handle that is only ever brought *up to date* is never opened."""
+    reader = DocumentIndex(settings, embedder)
+    assert reader.count() == 0
+    assert reader.bm25("INS-1007", limit=3, sources=None) == []
+
+    DocumentIndex(settings, embedder).upsert_chunks([chunk])
+
+    assert reader.count() == 1
+    assert reader.count("s1") == 1
+    assert reader.get_chunk(chunk.chunk_id) == chunk
+    assert reader.get_document_chunks(chunk.doc_id) == [chunk]
+    assert reader.bm25("INS-1007", limit=3, sources=None)
+    assert reader.vector("cracked weld", limit=3, sources=None)
+
+
 # ---- index currency and read-only opening ----
 
 
