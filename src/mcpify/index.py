@@ -41,7 +41,8 @@ Known limitations:
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator, Sequence
+import time
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
 import lancedb
@@ -75,6 +76,22 @@ _VECTOR_COLUMNS = [*_FIELDS, "_distance"]
 #: both. ``fetch`` is interactive -- it is the call that reads the passage a model is about
 #: to quote -- so this is the cheapest latency fix in the retrieval path.
 _SCALAR_COLUMNS = ("chunk_id", "doc_id")
+
+#: How many times a write that lost a commit race is tried again, and how long the first
+#: pause is (it lengthens with each attempt). LanceDB raises "Retryable commit conflict" and
+#: nothing retried it, so a second writer simply died. Runs against one data directory are
+#: serialised by a lock (``mcpify.ingest``), which makes this the second line of defence
+#: rather than the first: a writer outside mcpify, or a future path that does not lock.
+_WRITE_ATTEMPTS = 4
+_RETRY_PAUSE = 0.2
+
+#: What LanceDB's retryable conflict says. Matched on the message because the exception type
+#: is a plain ``RuntimeError`` raised from Rust, carrying no code to switch on.
+_RETRYABLE = "retryable commit conflict"
+
+#: What ``create_table`` says when another writer created it first. Not a failure: that
+#: table is as good as the one this process was about to make, so it is opened instead.
+_ALREADY_EXISTS = "already exists"
 
 
 def _schema(dimension: int) -> pa.Schema:
@@ -151,7 +168,7 @@ class DocumentIndex:
                 {**c.model_dump(), "vector": vector}
                 for c, vector in zip(batch, vectors, strict=True)
             ]
-            self._write(rows)
+            self._retrying(lambda rows=rows: self._write(rows))
         # The indices are *created* here if they are missing, because a full-text query
         # against a column with no inverted index does not degrade -- LanceDB refuses it
         # outright. Bringing them *up to date* is deliberately not done here: see
@@ -172,13 +189,41 @@ class DocumentIndex:
             return
         table.delete(col("source_id") == lit(source_id))
 
+    def _retrying(self, write: Callable[[], None]) -> None:
+        """Run one write, retrying the conflict LanceDB itself calls retryable.
+
+        The handle is brought up to date between attempts, because losing the race means
+        somebody else's version is now the current one and this write has to be applied on
+        top of it. Anything that is not that conflict is raised immediately: a retry loop
+        around a disk that is full only delays the report.
+        """
+        for attempt in range(1, _WRITE_ATTEMPTS + 1):
+            try:
+                write()
+                return
+            except Exception as exc:
+                if attempt == _WRITE_ATTEMPTS or _RETRYABLE not in str(exc).lower():
+                    raise
+                _log.warning("write lost a commit race (attempt %d), retrying: %s", attempt, exc)
+                time.sleep(_RETRY_PAUSE * attempt)
+                self._current_table()
+
     def _write(self, rows: list[dict[str, Any]]) -> None:
         table = self._current_table()
         if table is None:
-            self._table = self._db.create_table(
-                _TABLE, data=rows, schema=_schema(self._embedder.dimension)
-            )
-            return
+            try:
+                self._table = self._db.create_table(
+                    _TABLE, data=rows, schema=_schema(self._embedder.dimension)
+                )
+                return
+            except Exception as exc:
+                # Another writer created the table between the check and here. Its table is
+                # the same table; open it and merge into it rather than failing the run,
+                # which is what used to happen ("Table 'chunks' already exists").
+                if _ALREADY_EXISTS not in str(exc).lower():
+                    raise
+                _log.warning("another writer created %r first; using it", _TABLE)
+                table = self._table = self._db.open_table(_TABLE)
         (
             table.merge_insert("chunk_id")
             .when_matched_update_all()
@@ -208,16 +253,22 @@ class DocumentIndex:
             return
         self._ensure_indices_exist()
         if any(info.num_unindexed_rows > 0 for info in table.list_indices()):
-            table.optimize()
+            self._retrying(table.optimize)
 
     def _ensure_indices_exist(self) -> None:
         """Create any index the table does not have yet, and refresh none of them."""
         covered = {tuple(info.columns) for info in self._table.list_indices()}
         if (_FTS_COLUMN,) not in covered:
-            self._table.create_index(_FTS_COLUMN, config=FTS(), replace=True)
+            self._retrying(
+                lambda: self._table.create_index(_FTS_COLUMN, config=FTS(), replace=True)
+            )
         for column in _SCALAR_COLUMNS:
             if (column,) not in covered:
-                self._table.create_index(column, config=BTree(), replace=True)
+                self._retrying(
+                    lambda column=column: self._table.create_index(
+                        column, config=BTree(), replace=True
+                    )
+                )
 
     # ---- reads ----
 

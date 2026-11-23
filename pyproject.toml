@@ -8,6 +8,10 @@ version = "0.1.0"
 description = "Turn a document source into an MCP server."
 requires-python = ">=3.11"
 dependencies = [
+    # One ingest at a time per data directory (see mcpify.ingest). An OS file lock
+    # rather than a flag in the registry, because the processes to exclude are other
+    # processes and an OS lock is released when one of them dies.
+    "filelock>=3.12",
     "pydantic>=2.0",
     "pypdf>=4.0",
     "python-docx>=1.0",

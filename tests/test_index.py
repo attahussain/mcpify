@@ -670,6 +670,32 @@ def test_a_reader_sees_a_delete_a_second_instance_made(settings, embedder, chunk
     assert reader.get_document_chunks("doc-b") == []
 
 
+def test_a_cold_write_adopts_a_table_another_writer_created_in_between(
+    settings, embedder, chunk, monkeypatch
+):
+    """Two writers both finding no table, one of them losing the create.
+
+    An ingest run holds a lock, but the lock is around ``Ingestor.run`` and not around this
+    class, so two objects writing straight to the index -- a test, an eval harness, a second
+    tool over the same directory -- can still collide here. It used to end the run with
+    ``ValueError: Table 'chunks' already exists`` and half the documents indexed. The race is
+    forced rather than run, because a window of microseconds is not something to assert on.
+    """
+    first = DocumentIndex(settings, embedder)
+    first.upsert_chunks([chunk])
+    second = DocumentIndex(settings, embedder)
+    # As the loser sees it: no table when it looked, a table by the time it created one.
+    monkeypatch.setattr(second, "_current_table", lambda: None)
+
+    added = make_chunk("report-7", 0, "The west gate barrier was replaced on Monday.")
+    second.upsert_chunks([added])
+
+    monkeypatch.undo()
+    assert second.count() == 2
+    assert second.get_chunk(chunk.chunk_id) == chunk
+    assert second.get_chunk(added.chunk_id) == added
+
+
 def test_a_reader_opened_before_the_first_write_sees_the_table_when_it_appears(
     settings, embedder, chunk
 ):

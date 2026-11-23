@@ -26,6 +26,15 @@ the source, a chunker bug, an index that cannot be written: all propagate, after
 has been marked ``error`` with the reason. One unreadable file in a folder of thousands must
 not abort the run; a fault in mcpify itself must not be filed away as a bad document.
 
+**One run at a time, per data directory.** A run holds a lock file next to the registry for
+its whole duration. Two at once crashed one of them -- ``Table 'chunks' already exists`` on a
+cold index, ``Retryable commit conflict ... CreateIndex transaction was preempted`` on a warm
+one -- and left half the documents unindexed, for *different* sources as much as for the same
+one, because what they contend over is the table and its indices rather than any source. The
+lock is held across the status writes too, so one run's ``error`` can no longer land after
+another's ``ready`` and leave a complete source marked broken. A run that cannot take the
+lock raises :class:`ConcurrentIngestError` without touching the source.
+
 Known limitations, each deliberate and none of them fixed here:
 
 * **A document deleted from the source keeps its chunks.** Nothing enumerates the index, so a
@@ -33,8 +42,6 @@ Known limitations, each deliberate and none of them fixed here:
   chunks, its ``documents`` row and its share of both counts all survive until the source is
   removed (``Registry.remove`` plus ``DocumentIndex.delete_source``) and re-added. An edited
   document is handled; a deleted one is not.
-* **Two ingests of one source at once would interleave.** Nothing locks a source. The registry
-  does not prevent it and neither does this module.
 * **The whole document is held in memory**, by the connector and again as text. There is no
   size limit anywhere in the path.
 """
@@ -43,8 +50,12 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from collections.abc import Callable, Sized
+from collections.abc import Callable, Iterator, Sized
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
+
+from filelock import FileLock, Timeout
 
 from mcpify.chunker import chunk_document
 from mcpify.connectors import get_connector
@@ -53,9 +64,28 @@ from mcpify.index import DocumentIndex
 from mcpify.models import ExtractedDoc, RawDoc
 from mcpify.registry import Registry
 
-__all__ = ["IngestProgress", "IngestResult", "Ingestor", "document_id"]
+__all__ = [
+    "ConcurrentIngestError",
+    "IngestProgress",
+    "IngestResult",
+    "Ingestor",
+    "document_id",
+]
 
 _log = logging.getLogger(__name__)
+
+#: The lock file, next to the registry database. One per data directory, because that is the
+#: scope of what two runs collide over: the one LanceDB table and the one registry.
+_LOCK_NAME = "ingest.lock"
+
+#: How long a run waits for another run to finish before giving up. Long enough to cover two
+#: ordinary refreshes overlapping, short enough that nobody is left watching a dead terminal:
+#: the lock exists to prevent a corrupt index, not to queue work.
+_LOCK_TIMEOUT = 300.0
+
+
+class ConcurrentIngestError(RuntimeError):
+    """Another ingest holds this data directory and did not finish in time."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,9 +134,45 @@ def document_id(source_id: str, uri: str) -> str:
 class Ingestor:
     """Indexes a configured source, one document at a time."""
 
-    def __init__(self, registry: Registry, index: DocumentIndex) -> None:
+    def __init__(
+        self,
+        registry: Registry,
+        index: DocumentIndex,
+        *,
+        lock_timeout: float = _LOCK_TIMEOUT,
+    ) -> None:
         self._registry = registry
         self._index = index
+        self._lock_timeout = lock_timeout
+
+    @property
+    def lock_path(self) -> Path:
+        """The lock file one run at a time holds, beside the registry database.
+
+        Public so a caller can say where it is in an error message, and so a test can take
+        it. Taking it is not part of this class's contract -- ``run`` does that itself.
+        """
+        return self._registry.data_dir / _LOCK_NAME
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        """Hold the data directory for the duration of a run.
+
+        A real file lock, not a flag in the registry: the processes to exclude are other
+        processes, and an OS lock is released when one of them dies, which a flag is not.
+        """
+        lock = FileLock(str(self.lock_path), timeout=self._lock_timeout)
+        try:
+            lock.acquire()
+        except Timeout as exc:
+            raise ConcurrentIngestError(
+                f"another ingest is using {self._registry.data_dir} and did not finish "
+                f"within {self._lock_timeout:.0f}s; try again when it has"
+            ) from exc
+        try:
+            yield
+        finally:
+            lock.release()
 
     def run(
         self,
@@ -122,23 +188,55 @@ class Ingestor:
         source means, and ``list_sources`` can say the index is stale rather than let a model
         answer from old material.
 
-        ``KeyError`` if ``source_id`` is not registered. That is raised before anything is
-        touched, because there is no source row to record a status on.
+        ``KeyError`` if ``source_id`` is not registered, and ``ConcurrentIngestError`` if
+        another run holds the data directory. Both are raised before anything is touched --
+        there is no source row to record a status on in the first case, and in the second
+        this run never started, so the source must keep the status it had.
         """
         source = self._registry.get(source_id)
         if source is None:
             raise KeyError(source_id)
+        with self._locked():
+            # Holding the lock is what makes this safe: no other run is in progress, so any
+            # source still marked "indexing" is the wreckage of one that was killed, and
+            # nothing will ever clear it on its own. See Registry.reset_stale_indexing --
+            # a global ``index_incomplete`` means one such row makes a client hedge every
+            # answer about every source for ever.
+            for wedged in self._registry.reset_stale_indexing():
+                _log.warning("source %s was left mid-index by an interrupted run", wedged)
+            try:
+                return self._ingest(source.id, source.type, source.config, progress)
+            except Exception as exc:
+                # Broad on purpose, and it re-raises: the only thing this handler does is
+                # leave a reason on the source instead of a row stuck at "indexing" with
+                # nothing to explain it. Nothing is swallowed here -- the one exception that
+                # is *handled*, rather than recorded, is ExtractionError, and that is handled
+                # per document inside the loop. A BaseException (a Ctrl-C) deliberately
+                # passes straight through: the run is being abandoned, not failing.
+                self._record_failure(source.id, exc)
+                raise
+
+    def _record_failure(self, source_id: str, exc: Exception) -> None:
+        """Leave a failed source saying what went wrong *and* what it actually holds.
+
+        ``set_counts`` used to run only on the success path, so a run that failed partway
+        left a source reporting the counts it had before -- ``(0, 0)`` for a first run --
+        while ``search`` was returning its chunks. ``list_sources`` is the one place a client
+        can see how much of a source is there, and for a half-written source that is exactly
+        when it matters.
+
+        Recording the counts must not replace the reason: if counting fails too (the index
+        is what broke, after all) the status and the error still get written.
+        """
         try:
-            return self._ingest(source.id, source.type, source.config, progress)
-        except Exception as exc:
-            # Broad on purpose, and it re-raises: the only thing this handler does is leave a
-            # reason on the source instead of a row stuck at "indexing" with nothing to
-            # explain it. Nothing is swallowed here -- the one exception that is *handled*,
-            # rather than recorded, is ExtractionError, and that is handled per document
-            # inside the loop. A BaseException (a Ctrl-C) deliberately passes straight
-            # through: the run is being abandoned, not failing.
-            self._registry.set_status(source.id, "error", error=_reason(exc))
-            raise
+            self._registry.set_counts(
+                source_id,
+                self._registry.document_count(source_id),
+                self._index.count(source_id),
+            )
+        except Exception:  # noqa: BLE001 - the original failure is the one that matters
+            _log.warning("could not record counts for failed source %s", source_id, exc_info=True)
+        self._registry.set_status(source_id, "error", error=_reason(exc))
 
     def _ingest(
         self,

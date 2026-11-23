@@ -555,6 +555,175 @@ def test_running_an_unknown_source_raises_before_touching_the_index(ingestor, in
     assert index.count() == 0
 
 
+# ---- two ingests at once -----------------------------------------------------------------
+#
+# Two processes refreshing at the same time is not exotic: two terminals, a scheduled refresh
+# overlapping a manual one, or a `refresh --all` that someone starts twice. Both crashed
+# before: on a cold index with ``ValueError: Table 'chunks' already exists`` (6 of 12
+# documents indexed) and on a warm one with ``RuntimeError: lance error: Retryable commit
+# conflict ... CreateIndex transaction was preempted`` (13 of 18). LanceDB itself calls the
+# second one retryable; nothing retried it. It affects *different* sources, not only the
+# same one, because the contended objects are the table and its indices.
+
+
+def _run_concurrently(settings, registry, source_ids):
+    """One ``Ingestor`` per source, each with its own index handle, started at once.
+
+    Separate ``DocumentIndex`` and ``Embedder`` objects per worker, because that is what two
+    processes have; sharing them would hide the contention this is about.
+    """
+    import threading
+
+    from mcpify.embeddings import Embedder
+
+    failures: list[BaseException] = []
+    ready = threading.Barrier(len(source_ids))
+
+    def worker(source_id):
+        index = DocumentIndex(settings, Embedder.from_settings(settings))
+        ingestor = Ingestor(registry, index)
+        ready.wait()
+        try:
+            ingestor.run(source_id)
+        except BaseException as exc:  # noqa: BLE001 - recorded and asserted on
+            failures.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in source_ids]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=300)
+    assert not any(t.is_alive() for t in threads), "an ingest never finished"
+    return failures
+
+
+@pytest.fixture
+def two_sources(registry, tmp_path):
+    first = _write(tmp_path / "first", a_heat__md=HEAT, b_scaffolding__md=SCAFFOLD, c_meals__md=MEALS)
+    second = _write(tmp_path / "second", d_heat__md=HEAT, e_scaffolding__md=SCAFFOLD, f_meals__md=MEALS)
+    return (
+        registry.add(name="first", type="folder", config={"path": str(first)}),
+        registry.add(name="second", type="folder", config={"path": str(second)}),
+    )
+
+
+def test_two_ingests_of_different_sources_at_once_both_finish_on_a_cold_index(
+    settings, registry, embedder, two_sources
+):
+    failures = _run_concurrently(settings, registry, [s.id for s in two_sources])
+    assert failures == []
+    for source in two_sources:
+        stored = registry.get(source.id)
+        assert stored.status == "ready", stored.last_error
+        assert stored.doc_count == 3
+    reader = DocumentIndex(settings, embedder)
+    assert reader.count() == sum(reader.count(s.id) for s in two_sources)
+    assert all(reader.count(s.id) > 3 for s in two_sources)
+
+
+def test_two_ingests_of_different_sources_at_once_both_finish_on_a_warm_index(
+    settings, registry, embedder, ingestor, folder_source, two_sources
+):
+    # A warm index is the other failure: the first writer's CreateIndex gets preempted.
+    ingestor.run(folder_source.id)
+    failures = _run_concurrently(settings, registry, [s.id for s in two_sources])
+    assert failures == []
+    reader = DocumentIndex(settings, embedder)
+    for source in (folder_source, *two_sources):
+        assert registry.get(source.id).status == "ready"
+        assert reader.count(source.id) > 3
+
+
+def test_two_ingests_of_one_source_at_once_leave_it_ready_and_complete(
+    settings, registry, embedder, folder_source
+):
+    """Same source twice: the index is correct either way, but one worker's
+    ``set_status("error")`` could land after another's ``"ready"`` and leave a complete
+    source marked broken. Serialising the runs is what makes the last status the true one.
+    """
+    failures = _run_concurrently(settings, registry, [folder_source.id, folder_source.id])
+    assert failures == []
+    stored = registry.get(folder_source.id)
+    assert stored.status == "ready" and stored.last_error is None
+    reader = DocumentIndex(settings, embedder)
+    assert stored.doc_count == 3
+    assert stored.chunk_count == reader.count(folder_source.id) > 3
+
+
+def test_a_run_that_cannot_take_the_lock_fails_before_touching_the_source(
+    settings, registry, index, folder_source, tmp_path
+):
+    """A clear error and an untouched source, rather than a wait with no end. The source
+    keeps whatever status it had: this run never started."""
+    from filelock import FileLock
+
+    from mcpify.ingest import ConcurrentIngestError
+
+    registry.set_status(folder_source.id, "ready")
+    ingestor = Ingestor(registry, index, lock_timeout=0.2)
+    held = FileLock(str(ingestor.lock_path))
+    held.acquire()
+    try:
+        with pytest.raises(ConcurrentIngestError):
+            ingestor.run(folder_source.id)
+    finally:
+        held.release()
+    assert registry.get(folder_source.id).status == "ready"
+    assert index.count() == 0
+
+
+def test_a_retryable_commit_conflict_is_retried(index, chunks_of_one_document, monkeypatch):
+    """LanceDB calls this one "Retryable" and nothing retried it. The lock makes it rare
+    rather than impossible -- a writer outside mcpify, or a future unlocked path."""
+    calls = []
+    real = index._write
+
+    def conflicting(rows):
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError(
+                "lance error: Retryable commit conflict for version 32: This CreateIndex "
+                "transaction was preempted by concurrent transaction"
+            )
+        return real(rows)
+
+    monkeypatch.setattr(index, "_write", conflicting)
+    index.upsert_chunks(chunks_of_one_document)
+    assert len(calls) > 2  # the failing write was tried again
+    assert index.count() == len(chunks_of_one_document)
+
+
+def test_an_error_that_is_not_retryable_is_not_retried(index, chunks_of_one_document, monkeypatch):
+    calls = []
+
+    def boom(rows):
+        calls.append(1)
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(index, "_write", boom)
+    with pytest.raises(RuntimeError, match="disk full"):
+        index.upsert_chunks(chunks_of_one_document)
+    assert len(calls) == 1
+
+
+@pytest.fixture
+def chunks_of_one_document():
+    from mcpify.models import Chunk
+
+    return [
+        Chunk.make(
+            doc_id="doc",
+            source_id="s1",
+            title="Report",
+            section="Notes",
+            text=f"passage number {i} about turbine bearing wear",
+            uri="file:///reports/doc.md",
+            position=i,
+        )
+        for i in range(70)  # more than one write batch, so there is a second _write call
+    ]
+
+
 # ---- the search index is refreshed once per run, not once per document ------------------
 
 
@@ -646,6 +815,88 @@ def test_an_empty_source_ends_ready_with_nothing_indexed(ingestor, registry, ind
     assert stored.status == "ready" and (stored.doc_count, stored.chunk_count) == (0, 0)
     assert stored.last_refresh_at is not None
     assert index.count() == 0
+
+
+# ---- a source left mid-index by a run that was killed ------------------------------------
+
+
+def test_any_refresh_recovers_a_source_wedged_at_indexing(
+    ingestor, registry, folder_source, empty_source
+):
+    """The only thing a user can do about a wedged source is refresh, so refreshing
+    *anything* has to recover it. Otherwise the global ``index_incomplete`` stays raised for
+    ever and ``mcpify list`` shows "indexing", which is what a working refresh looks like.
+    """
+    registry.set_status(folder_source.id, "indexing")
+
+    ingestor.run(empty_source.id)
+
+    stored = registry.get(folder_source.id)
+    assert stored.status == "error"
+    assert "interrupted" in stored.last_error and "refresh" in stored.last_error
+
+
+def test_refreshing_the_wedged_source_itself_leaves_it_ready(ingestor, registry, folder_source):
+    registry.set_status(folder_source.id, "indexing")
+    assert ingestor.run(folder_source.id).documents == 3
+    stored = registry.get(folder_source.id)
+    assert stored.status == "ready" and stored.last_error is None
+
+
+def test_a_run_in_progress_is_not_mistaken_for_a_wedged_one(ingestor, registry, folder_source):
+    # The sweep runs under the ingest lock and before this source is marked indexing, so a
+    # run must never reset itself: "indexing" during a run still means indexing.
+    seen = []
+    ingestor.run(
+        folder_source.id,
+        progress=lambda p: seen.append(registry.get(folder_source.id).status),
+    )
+    assert set(seen) == {"indexing"}
+
+
+# ---- what a half-written source says it holds --------------------------------------------
+
+
+def test_a_failed_run_records_the_counts_the_source_actually_has(
+    ingestor, registry, index, folder_source, monkeypatch
+):
+    """``set_counts`` ran only on the success path, so a run that failed partway left the
+    source reporting ``(0, 0)`` -- for a first run -- while ``search`` was returning its
+    chunks. ``list_sources`` is where a client looks to see how much of a source is there.
+    """
+    real = index.upsert_chunks
+    calls = []
+
+    def fail_on_the_third(chunks):
+        calls.append(1)
+        if len(calls) == 3:
+            raise RuntimeError("disk full")
+        real(chunks)
+
+    monkeypatch.setattr(index, "upsert_chunks", fail_on_the_third)
+    with pytest.raises(RuntimeError):
+        ingestor.run(folder_source.id)
+
+    stored = registry.get(folder_source.id)
+    assert stored.status == "error" and "disk full" in stored.last_error
+    assert index.count(folder_source.id) > 0, "the fixture must leave chunks behind"
+    assert stored.chunk_count == index.count(folder_source.id)
+    assert stored.doc_count == registry.document_count(folder_source.id) == 2
+
+
+def test_a_failure_that_also_breaks_counting_still_records_the_reason(
+    ingestor, registry, index, folder_source, monkeypatch
+):
+    monkeypatch.setattr(
+        index, "upsert_chunks", lambda chunks: (_ for _ in ()).throw(RuntimeError("disk full"))
+    )
+    monkeypatch.setattr(
+        index, "count", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("index unreadable"))
+    )
+    with pytest.raises(RuntimeError, match="disk full"):
+        ingestor.run(folder_source.id)
+    stored = registry.get(folder_source.id)
+    assert stored.status == "error" and "disk full" in stored.last_error
 
 
 # ---- progress reporting -----------------------------------------------------------------

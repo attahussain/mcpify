@@ -591,6 +591,38 @@ async def test_fetch_on_an_empty_index_is_not_found(mcp_client_empty):
     assert (await mcp_client_empty.call("fetch", id="anything"))["error"] == "not_found"
 
 
+# ---- index_incomplete tells the truth about every status that is not "ready" ------------
+
+
+async def test_search_reports_incomplete_when_a_source_failed(mcp_client, registry, indexed_source):
+    """A run that failed partway leaves a partially written index and status ``error``, and
+    the flag used to cover only ``indexing`` -- so a half-indexed corpus was served as a
+    complete answer. The flag is deliberately pessimistic for exactly this reason: a client
+    that over-caveats adds a sentence, one that under-caveats states half an answer as fact.
+    """
+    registry.set_status(indexed_source.id, "error", error="disk full")
+    assert (await mcp_client.call("search", query="heat"))["index_incomplete"] is True
+
+
+async def test_search_reports_incomplete_for_a_source_that_was_never_refreshed(
+    mcp_client, registry, indexed_source
+):
+    # Configured and not indexed is not complete either: `mcpify add` then a search before
+    # the first `refresh` is the commonest way to be missing content.
+    registry.add(name="Not yet", type="folder", config={"path": "/elsewhere"})
+    assert (await mcp_client.call("search", query="heat"))["index_incomplete"] is True
+
+
+async def test_search_is_complete_only_when_every_source_is_ready(
+    mcp_client, registry, ingestor, indexed_source, tmp_path
+):
+    other_folder = _folder(tmp_path / "other", d_scaffolding__md=SCAFFOLD)
+    other = registry.add(name="Other", type="folder", config={"path": str(other_folder)})
+    assert (await mcp_client.call("search", query="heat"))["index_incomplete"] is True
+    ingestor.run(other.id)
+    assert (await mcp_client.call("search", query="heat"))["index_incomplete"] is False
+
+
 # ---- arguments the schema forbids, which the MCP layer does not check -------------------
 #
 # mcp 2.3's lowlevel Server does not validate arguments against input_schema at all, so the

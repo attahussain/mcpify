@@ -56,6 +56,11 @@ STATUSES: tuple[str, ...] = get_args(Source.model_fields["status"].annotation)
 #: How long a write waits for another process's write to finish before giving up.
 _BUSY_TIMEOUT = 30.0
 
+#: What :meth:`Registry.reset_stale_indexing` leaves on a source whose run never finished.
+#: It is read by a person in ``mcpify list`` and by a model through ``list_sources``, so it
+#: says what happened and what to do rather than naming an internal state.
+INTERRUPTED = "indexing was interrupted before it finished; refresh this source again"
+
 _COLUMNS = (
     "id",
     "name",
@@ -111,6 +116,16 @@ class Registry:
     def from_settings(cls, settings: Settings) -> Registry:
         return cls(settings.db_path)
 
+    @property
+    def data_dir(self) -> Path:
+        """The directory this registry lives in, which is mcpify's data directory.
+
+        The one place that knows where mcpify's own state is and is passed to everything
+        that writes it, so it is where the ingest lock goes (``mcpify.ingest``). Nothing
+        here uses it.
+        """
+        return self._path.parent
+
     # ---- writes ----
 
     def add(self, name: str, type: str, config: dict[str, Any]) -> Source:  # noqa: A002
@@ -146,6 +161,39 @@ class Registry:
         if status not in STATUSES:
             raise ValueError(f"unknown status {status!r}; expected one of {STATUSES}")
         self._update("status = ?, last_error = ?", (status, error), source_id)
+
+    def reset_stale_indexing(self, reason: str = INTERRUPTED) -> list[str]:
+        """Move every source still stuck at ``indexing`` to ``error``, and say which.
+
+        Nothing else ever clears ``indexing``. A normal run leaves ``ready`` and a failing
+        one leaves ``error``, but a killed process, a power loss or the deliberately
+        pass-through ``KeyboardInterrupt`` leaves the row exactly as it was -- for ever. The
+        serving process's ``index_incomplete`` is a *global* flag, so one such row makes a
+        client caveat every answer about every source indefinitely, and nothing in the
+        product says so or offers a way out: ``mcpify list`` shows "indexing", which is what
+        a working refresh looks like.
+
+        ``error`` with a reason is the recovery. It is honest (the source is partly indexed
+        and nobody is indexing it), it is visible, it says what to do, and a successful
+        refresh clears it. The flag stays raised, which is correct -- the index really is
+        incomplete -- but it is now attached to something a user can act on.
+
+        **The caller must hold the ingest lock.** That is what makes "still indexing" mean
+        "nobody is indexing it": while the lock is held no run is in progress. ``Ingestor``
+        calls this under the lock at the start of every run, so any refresh of any source
+        recovers every wedged source. It is also the primitive an operator-facing reset
+        command would call, with the lock held for the same reason.
+        """
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id FROM sources WHERE status = ?", ("indexing",)
+            ).fetchall()
+            if rows:
+                conn.execute(
+                    "UPDATE sources SET status = ?, last_error = ? WHERE status = ?",
+                    ("error", reason, "indexing"),
+                )
+        return [row["id"] for row in rows]
 
     def set_counts(self, source_id: str, doc_count: int, chunk_count: int) -> None:
         """Record how many documents and chunks a source currently has in the index."""

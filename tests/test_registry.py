@@ -320,3 +320,64 @@ def test_opening_a_registry_written_before_the_documents_table_existed(tmp_path)
     reopened = Registry(db_path)
     assert [s.name for s in reopened.list()] == ["legacy"]
     assert reopened.indexed_hash("s1", "file:///a.md") is None
+
+
+# ---- a run that was killed mid-index -----------------------------------------------------
+
+
+def test_reset_stale_indexing_moves_a_wedged_source_to_error_with_a_reason(registry):
+    """Nothing else ever clears ``indexing``: a killed process, a power loss or the
+    deliberately pass-through KeyboardInterrupt leaves the row there for ever, and the
+    serving process's ``index_incomplete`` is global, so one such row makes a client caveat
+    every answer about every source until somebody completes a full refresh.
+    """
+    wedged = registry.add(name="killed", type="folder", config={})
+    registry.set_status(wedged.id, "indexing")
+
+    assert registry.reset_stale_indexing() == [wedged.id]
+
+    stored = registry.get(wedged.id)
+    assert stored.status == "error"
+    assert "interrupted" in stored.last_error
+    assert "refresh" in stored.last_error  # it says what to do, not just what happened
+
+
+def test_reset_stale_indexing_leaves_every_other_status_alone(registry):
+    sources = {}
+    for status in ("new", "ready", "error"):
+        source = registry.add(name=status, type="folder", config={})
+        registry.set_status(source.id, status, error="original reason" if status == "error" else None)
+        sources[status] = source
+
+    assert registry.reset_stale_indexing() == []
+
+    assert registry.get(sources["new"].id).status == "new"
+    assert registry.get(sources["ready"].id).status == "ready"
+    assert registry.get(sources["error"].id).last_error == "original reason"
+
+
+def test_reset_stale_indexing_reports_every_wedged_source(registry):
+    wedged = []
+    for name in ("a", "b", "c"):
+        source = registry.add(name=name, type="folder", config={})
+        registry.set_status(source.id, "indexing")
+        wedged.append(source.id)
+    fine = registry.add(name="d", type="folder", config={})
+    registry.set_status(fine.id, "ready")
+
+    assert sorted(registry.reset_stale_indexing()) == sorted(wedged)
+    assert registry.reset_stale_indexing() == []  # nothing left to reset
+    assert registry.get(fine.id).status == "ready"
+
+
+def test_a_successful_refresh_clears_an_interrupted_reason(registry):
+    source = registry.add(name="killed", type="folder", config={})
+    registry.set_status(source.id, "indexing")
+    registry.reset_stale_indexing()
+    registry.set_status(source.id, "ready")
+    assert registry.get(source.id).last_error is None
+
+
+def test_the_data_dir_is_where_the_registry_lives(tmp_path):
+    registry = Registry(tmp_path / "state" / "mcpify.db")
+    assert registry.data_dir == tmp_path / "state"

@@ -9,7 +9,9 @@ and the index tolerates a reader -- so every request is answered from whatever i
 the moment it arrives.
 
 **A partially built index answers, and says so.** ``search`` carries ``index_incomplete``,
-set whenever any source is still ``indexing``. Silent staleness is the failure this product
+set whenever any source is anything other than ``ready`` -- still ``indexing``, left in
+``error`` by a run that stopped partway with what it had written, or ``new`` and never
+refreshed at all. Silent staleness is the failure this product
 is built to avoid: a model that cannot tell a partial answer from a complete one will present
 the partial one as complete. The flag is deliberately pessimistic -- it is raised even when
 the sources being searched are not the ones still indexing, because over-reporting makes a
@@ -273,7 +275,7 @@ def _search(
     )
     return {
         "results": [hit.model_dump() for hit in hits],
-        "index_incomplete": _any_source_indexing(registry),
+        "index_incomplete": _index_incomplete(registry),
     }
 
 
@@ -349,8 +351,20 @@ def _fetch(index: DocumentIndex, arguments: dict[str, Any]) -> dict[str, Any]:
     return {"error": "not_found", "id": identifier}
 
 
-def _any_source_indexing(registry: Registry) -> bool:
-    return any(source.status == "indexing" for source in registry.list())
+def _index_incomplete(registry: Registry) -> bool:
+    """Whether any source is something other than fully indexed.
+
+    Every status that is not ``ready`` means the client is not seeing everything, and each
+    for a different reason: ``indexing`` is still being written, ``error`` is a run that
+    stopped partway and left what it had got to, and ``new`` is a source that has been
+    configured and never refreshed. Only ``error`` and ``indexing`` used to count, which
+    served a half-written corpus as a complete answer.
+
+    Deliberately pessimistic, and deliberately global: a client that over-caveats adds a
+    sentence, a client that under-caveats states half an answer as fact. ``list_sources``
+    is where a client goes to find out which source it is and what to do about it.
+    """
+    return any(source.status != "ready" for source in registry.list())
 
 
 # ---- payloads ----------------------------------------------------------------------------
