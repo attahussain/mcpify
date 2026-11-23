@@ -632,17 +632,22 @@ async def test_search_is_complete_only_when_every_source_is_ready(
 
 
 def _record_search_limits(monkeypatch):
-    """Every ``limit`` the handler passes down to the retriever, as a growing list."""
+    """Every ``limit`` the handler passes down to the retriever, as a growing list.
+
+    Recorded on ``search_outcome``, which is the method the handler calls: ``search`` is a
+    wrapper around it, so patching ``search`` would record nothing and every assertion below
+    would read as an empty list rather than as a wrong limit.
+    """
     from mcpify.retriever import Retriever
 
-    real = Retriever.search
+    real = Retriever.search_outcome
     seen: list[object] = []
 
     def recording(self, query, sources=None, limit=10):
         seen.append(limit)
         return real(self, query, sources=sources, limit=limit)
 
-    monkeypatch.setattr(Retriever, "search", recording)
+    monkeypatch.setattr(Retriever, "search_outcome", recording)
     return seen
 
 
@@ -759,7 +764,7 @@ async def test_an_unexpected_handler_failure_is_a_tool_error_and_leaves_the_sess
 
     monkeypatch.setattr(
         Retriever,
-        "search",
+        "search_outcome",
         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("the index is on fire")),
     )
     raw = await mcp_client.call_raw("search", query="heat")
@@ -918,3 +923,129 @@ async def test_run_stdio_is_a_plain_callable(server):
     # Not a coroutine function: it is the process entry point a CLI calls, and it owns the
     # event loop rather than asking its caller for one.
     assert callable(run_stdio) and not inspect.iscoroutinefunction(run_stdio)
+
+
+# ---- the relevance floor, as a client sees it -------------------------------------------
+#
+# ``search`` can now return nothing *and say why*. The payload carries it additively: an
+# ordinary answer is byte for byte what it was before, and ``no_match`` appears only when the
+# floor vetoed the search. A client that has never heard of it is unaffected.
+#
+# The fixture holds VC-2026-0700, a real reference sharing a prefix with the fake
+# VC-2026-9999 the tests query. Without that sibling in the index the central assertion would
+# pass whatever the extraction did.
+
+VESSEL_LOG = """# Vessel call log
+
+## February
+
+Vessel call VC-2026-0700 came alongside berth four at 04:10 and sailed the same evening,
+and mooring inspection MI-2026-0041 was raised against it after a spring line was found
+chafed at the fairlead.
+"""
+
+FAKE_REFERENCE = "VC-2026-9999"
+REAL_REFERENCE = "VC-2026-0700"
+
+
+@pytest.fixture
+def vessel_source(registry, ingestor, tmp_path):
+    folder = _folder(tmp_path / "berths", a_calls__md=VESSEL_LOG)
+    source = registry.add(name="Berth records", type="folder", config={"path": str(folder)})
+    ingestor.run(source.id)
+    return registry.get(source.id)
+
+
+async def test_search_says_which_reference_it_could_not_find(mcp_client, vessel_source):
+    answer = await mcp_client.call("search", query=f"what happened on vessel call {FAKE_REFERENCE}")
+    assert answer["results"] == []
+    assert answer["no_match"] == {
+        "reason": "reference_not_found",
+        "references": [FAKE_REFERENCE],
+        "detail": f"no document in the searched sources contains {FAKE_REFERENCE}",
+    }
+
+
+async def test_a_reference_the_corpus_holds_is_answered_as_before(mcp_client, vessel_source):
+    answer = await mcp_client.call("search", query=f"what happened on vessel call {REAL_REFERENCE}")
+    assert answer["results"], "the real reference must still be answered"
+    assert "no_match" not in answer, "and nothing is said about a reference that was found"
+
+
+async def test_the_veto_is_distinguishable_from_an_exhausted_index(mcp_client_empty):
+    """An empty index keeps its old answer and makes no claim about any corpus.
+
+    A client that could not tell these apart would report that VC-2026-9999 does not exist
+    when the truth is that nothing has been indexed yet.
+    """
+    answer = await mcp_client_empty.call("search", query=f"vessel call {FAKE_REFERENCE}")
+    assert answer["results"] == []
+    assert "no_match" not in answer
+
+
+async def test_an_ordinary_search_payload_is_exactly_what_it_was(mcp_client, indexed_source):
+    """Additive: the key appears only when the floor fired, so an existing client is intact."""
+    answer = await mcp_client.call("search", query="heat")
+    assert set(answer) == {"results", "index_incomplete"}
+
+
+async def test_the_veto_reaches_a_client_that_reads_the_text_content(mcp_client, vessel_source):
+    """Both surfaces carry it, because a client may read either.
+
+    The JSON text block is the one some clients read instead of the structured content, and
+    a payload that only survives in the structured half is a payload half the clients cannot
+    see.
+    """
+    result = await mcp_client.call_raw("search", query=f"incident {FAKE_REFERENCE}")
+    payload = json.loads(result.content[0].text)
+    assert payload["results"] == []
+    assert payload["no_match"]["references"] == [FAKE_REFERENCE]
+    assert FAKE_REFERENCE in payload["no_match"]["detail"]
+
+
+async def test_the_veto_is_scoped_to_the_sources_the_client_asked_for(
+    mcp_client, vessel_source, registry, ingestor, tmp_path
+):
+    """A reference that exists in one source is missing from a search of another.
+
+    ``sources`` is the client's filter, so "no document contains it" has to mean "no document
+    in the sources you named", not "nowhere in the index".
+    """
+    folder = _folder(tmp_path / "other", a_heat__md=HEAT)
+    other = registry.add(name="Handbook", type="folder", config={"path": str(folder)})
+    ingestor.run(other.id)
+
+    unscoped = await mcp_client.call("search", query=REAL_REFERENCE)
+    assert unscoped["results"], "the reference really is in the index"
+
+    scoped = await mcp_client.call("search", query=REAL_REFERENCE, sources=[other.id])
+    assert scoped["results"] == []
+    assert scoped["no_match"]["references"] == [REAL_REFERENCE]
+
+
+async def test_fetch_is_not_affected_by_the_floor(mcp_client, index, vessel_source, tmp_path):
+    """``fetch`` returns a passage by id and asks no question the floor could answer.
+
+    Worth asserting rather than assuming: the floor was added to one of three tools, and a
+    client that searched for the real reference and then fetched the passage must still get
+    it even while a search for the fake one returns nothing.
+    """
+    chunk = _chunks(index, vessel_source, tmp_path / "berths", "a_calls.md")[0]
+    vetoed = await mcp_client.call("search", query=FAKE_REFERENCE)
+    assert vetoed["results"] == []
+
+    fetched = await mcp_client.call("fetch", id=chunk.chunk_id)
+    assert REAL_REFERENCE in fetched["text"]
+    assert "no_match" not in fetched
+
+
+async def test_list_sources_is_not_affected_by_the_floor(mcp_client, vessel_source):
+    answer = await mcp_client.call("list_sources")
+    assert [source["id"] for source in answer["sources"]] == [vessel_source.id]
+    assert set(answer) == {"sources"}
+
+
+async def test_the_search_tool_tells_a_client_the_key_exists(mcp_client):
+    """A field no client is told about is a field no client reads."""
+    search = next(tool for tool in await mcp_client.list_tools() if tool.name == "search")
+    assert "no_match" in search.description
