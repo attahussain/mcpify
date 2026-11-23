@@ -1,7 +1,7 @@
 import pytest
 
 from mcpify.config import Settings
-from mcpify.index import DocumentIndex
+from mcpify.index import _FIELDS, DocumentIndex
 from mcpify.models import Chunk
 
 
@@ -28,6 +28,20 @@ def fts_indices(index):
 
 def table_version(index):
     return raw_table(index).version
+
+
+def lookup_plan(index, column, value):
+    """LanceDB's own query plan for a lookup on ``column``.
+
+    The one assertion that can tell "used an index" from "scanned the table" without timing
+    anything: the plan names a ``ScalarIndexQuery`` or it names a filter LanceRead applies
+    to every fragment.
+    """
+    from lancedb.expr import col, lit
+
+    return (
+        raw_table(index).search().where(col(column) == lit(value)).select(["chunk_id"])
+    ).explain_plan(True)
 
 
 @pytest.fixture
@@ -486,6 +500,114 @@ def test_vector_applies_the_source_filter_before_the_limit(index):
     assert index.vector(query, limit=1, sources=None)[0][0].source_id == "hot"
     hits = index.vector(query, limit=1, sources=["cold"])
     assert [c.source_id for c, _ in hits] == ["cold"]
+
+
+# ---- what a search actually reads off disk ----
+
+
+def record_columns(monkeypatch, builder_class):
+    """What queries of ``builder_class`` *ask* for and what they *return*, as two lists.
+
+    Both, because they are different facts. lancedb 0.41 auto-projects the score column
+    whether or not a projection names it, and warns that it will stop doing so -- so an
+    assertion on the returned columns alone cannot tell a projection that names the score
+    column from one that forgot it, and would not notice the upgrade that breaks the second.
+    """
+    from lancedb import query as lancedb_query
+
+    cls = getattr(lancedb_query, builder_class)
+    real_select, real_to_arrow = cls.select, cls.to_arrow
+    asked: list[list[str]] = []
+    returned: list[list[str]] = []
+
+    def recording_select(self, columns):
+        asked.append(list(columns))
+        return real_select(self, columns)
+
+    def recording_to_arrow(self, *args, **kwargs):
+        table = real_to_arrow(self, *args, **kwargs)
+        returned.append(list(table.column_names))
+        return table
+
+    monkeypatch.setattr(cls, "select", recording_select)
+    monkeypatch.setattr(cls, "to_arrow", recording_to_arrow)
+    return asked, returned
+
+
+@pytest.mark.parametrize(
+    ("method", "builder_class", "score_column"),
+    [
+        ("bm25", "LanceFtsQueryBuilder", "_score"),
+        ("vector", "LanceVectorQueryBuilder", "_distance"),
+    ],
+)
+def test_a_search_does_not_materialise_the_embedding_column(
+    index, chunks_fixture, monkeypatch, method, builder_class, score_column
+):
+    """Both legs ended ``to_arrow().to_pylist()`` with no projection, so the 384-float
+    ``vector`` of every candidate row was converted into Python floats although ``_to_chunk``
+    never looks at it. Measured at 3,000 candidates: the BM25 leg 94.7 -> 24.0 ms (75%) and
+    the vector leg 199.1 -> 123.4 ms (38%). Small at ``limit=10``; it multiplies every large
+    limit by 4-5x, which is why it belongs with the limit ceiling.
+    """
+    index.upsert_chunks(chunks_fixture)
+    index.refresh_indices()
+    asked, returned = record_columns(monkeypatch, builder_class)
+
+    assert getattr(index, method)("INS-1007 heat", limit=5, sources=None)
+
+    assert asked, "the leg asked for no projection at all, so it reads every column"
+    for names in asked:
+        assert "vector" not in names, names
+        # Naming the score column is not optional: lancedb 0.41 auto-projects it and warns
+        # that it will stop, so a projection that omits it breaks on a later version -- and
+        # the symptom would be a KeyError on every search, not a slow one.
+        assert score_column in names, names
+        assert set(_FIELDS) <= set(names), names
+    for names in returned:
+        assert "vector" not in names, names
+
+
+# ---- lookups by id are index queries, not table scans ----
+
+
+def test_a_lookup_by_chunk_id_or_doc_id_uses_a_scalar_index(index, chunks_fixture):
+    """``fetch`` is on the interactive path -- it is the call a model makes after ``search``
+    to read the passage it is about to quote -- and with no scalar index every lookup scans
+    the whole table: measured 6.5 -> 45.5 ms by chunk_id and 10.5 -> 84.6 ms by doc_id going
+    from 421 to 40,002 chunks, extrapolating to about a second at 400k.
+    """
+    index.upsert_chunks(chunks_fixture)
+    index.refresh_indices()
+    for column in ("chunk_id", "doc_id"):
+        plan = lookup_plan(index, column, "no-such-id")
+        assert "ScalarIndexQuery" in plan, f"{column} lookup scans the table:\n{plan}"
+
+
+def test_a_row_no_scalar_index_covers_yet_is_still_found(index, chunks_fixture):
+    """The scalar indices are created on the write path and refreshed once per run like the
+    full-text one, so between the two a lookup has to find rows the index does not cover.
+    """
+    index.upsert_chunks(chunks_fixture[:1])
+    index.refresh_indices()
+    late = make_chunk("report-4", 0, "The gantry rail was regreased on the north side.")
+    index.upsert_chunks([late])
+    assert any(info.num_unindexed_rows > 0 for info in raw_table(index).list_indices())
+
+    assert index.get_chunk(late.chunk_id) == late
+    assert index.get_document_chunks("report-4") == [late]
+    assert index.count("s1") == 2
+
+
+def test_refresh_indices_brings_every_index_up_to_date_not_just_the_full_text_one(
+    index, chunks_fixture
+):
+    index.upsert_chunks(chunks_fixture[:2])
+    index.refresh_indices()
+    index.upsert_chunks(chunks_fixture[2:])
+    index.refresh_indices()
+    covered = {tuple(i.columns): i.num_unindexed_rows for i in raw_table(index).list_indices()}
+    assert covered == {("text",): 0, ("chunk_id",): 0, ("doc_id",): 0}
 
 
 # ---- a second handle over the same directory (a concurrent ingest) ----

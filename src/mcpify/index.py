@@ -24,6 +24,9 @@ Design notes that matter to callers:
   cover the newest rows still answers correctly on lancedb 0.41 -- the version this is tested
   against -- and that is the behaviour the deferral rests on, so it has a test of its own
   rather than a comment. Opening a table, even a stale one, publishes no version.
+* ``chunk_id`` and ``doc_id`` carry scalar (BTree) indices, so ``fetch``'s lookups are index
+  queries rather than table scans. They are created and refreshed exactly like the full-text
+  index, and a lookup still finds rows they do not cover yet.
 * Every predicate is built with LanceDB's expression API (values are bound as literals), never
   by splicing ids into SQL text. ``lancedb>=0.41`` is the tested floor; ``lancedb.expr``
   (``col``, ``lit``, ``isin``) is newer API and untested below it.
@@ -44,7 +47,7 @@ from typing import Any
 import lancedb
 import pyarrow as pa
 from lancedb.expr import Expr, col, lit
-from lancedb.index import FTS
+from lancedb.index import FTS, BTree
 
 from mcpify.config import Settings
 from mcpify.embeddings import Embedder
@@ -58,6 +61,20 @@ _FIELDS = ("chunk_id", "doc_id", "source_id", "title", "section", "text", "uri",
 
 #: The column BM25 searches, and the one the full-text index is built on.
 _FTS_COLUMN = "text"
+
+#: What each search leg reads back. ``_to_chunk`` uses only ``_FIELDS``, so without an
+#: explicit projection LanceDB also materialises the 384-float ``vector`` of every candidate
+#: row as Python floats -- measured at 75% of the BM25 leg at 3,000 candidates. The score
+#: column has to be named: lancedb 0.41 auto-projects it and warns that it will stop.
+_BM25_COLUMNS = [*_FIELDS, "_score"]
+_VECTOR_COLUMNS = [*_FIELDS, "_distance"]
+
+#: The columns ``fetch`` looks a row up by. Each gets a scalar (BTree) index, because
+#: without one every lookup scans the table: measured 6.5 -> 45.5 ms by chunk_id and
+#: 10.5 -> 84.6 ms by doc_id going from 421 to 40,002 chunks, with a not-found paying for
+#: both. ``fetch`` is interactive -- it is the call that reads the passage a model is about
+#: to quote -- so this is the cheapest latency fix in the retrieval path.
+_SCALAR_COLUMNS = ("chunk_id", "doc_id")
 
 
 def _schema(dimension: int) -> pa.Schema:
@@ -198,6 +215,9 @@ class DocumentIndex:
         covered = {tuple(info.columns) for info in self._table.list_indices()}
         if (_FTS_COLUMN,) not in covered:
             self._table.create_index(_FTS_COLUMN, config=FTS(), replace=True)
+        for column in _SCALAR_COLUMNS:
+            if (column,) not in covered:
+                self._table.create_index(column, config=BTree(), replace=True)
 
     # ---- reads ----
 
@@ -240,7 +260,7 @@ class DocumentIndex:
         if predicate is not None:
             builder = builder.where(predicate)
         try:
-            rows = builder.limit(limit).to_arrow().to_pylist()
+            rows = builder.limit(limit).select(_BM25_COLUMNS).to_arrow().to_pylist()
         except ValueError as exc:
             if "full text search" not in str(exc).lower():
                 raise
@@ -261,7 +281,7 @@ class DocumentIndex:
         builder = table.search(self._embedder.embed_query(query)).distance_type("cosine")
         if predicate is not None:
             builder = builder.where(predicate)
-        rows = builder.limit(limit).to_arrow().to_pylist()
+        rows = builder.limit(limit).select(_VECTOR_COLUMNS).to_arrow().to_pylist()
         return [(_to_chunk(r), 1.0 - float(r["_distance"])) for r in rows]
 
     # ---- helpers ----
