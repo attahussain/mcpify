@@ -71,6 +71,65 @@ _IDENTIFIER = re.compile(
 )
 
 
+# What the relevance floor extracts from a query, and deliberately NOT ``_IDENTIFIER``.
+# A reference is a whole run of word characters and hyphens, taken greedily, so
+# ``VC-2026-9999`` is one token. ``_IDENTIFIER`` splits it into ``VC-2026`` and ``9999``,
+# and ``VC-2026`` then whole-word-matches inside the real ``VC-2026-0700`` -- a hyphen is
+# not a word character -- so a reference that exists nowhere reads as present. Measured:
+# that one defect saw 6 of 12 absent references as present. The two patterns answer
+# different questions (how to *rank* a query, versus what the query *names*) and are kept
+# apart on purpose; see ``reference_tokens``.
+_REFERENCE_RUN = re.compile(r"(?<![\w-])[\w-]+(?![\w-])")
+
+#: A bare digit run has to be at least this long to read as a reference rather than a
+#: count. Four is what ``looks_like_identifier`` already uses, so "staff bulletin 99" names
+#: no reference on either path.
+_BARE_DIGITS = re.compile(r"\d{4,}")
+
+
+def reference_tokens(query: str) -> list[str]:
+    """The references ``query`` names, whole, in order, each listed once.
+
+    A run of word characters and hyphens qualifies when it mixes letters and digits *and*
+    its first alphanumeric character is a letter (``SOP-1099``, ``INS1007``,
+    ``VC-2026-9999``), or when it holds no letter at all and runs to four or more digits
+    (``2026``, ``03300``). Digits first is a quantity, not a reference, so ``2-week`` and
+    ``19.99`` name nothing; neither does a short digit run, which is a count ("bay 5",
+    "staff bulletin 99"). That is the same intent ``looks_like_identifier`` encodes, applied
+    to whole hyphenated runs rather than to the pieces of one.
+
+    Extraction is **greedy and this is the point**: ``VC-2026-9999`` is one token. The
+    relevance floor asks whether the corpus contains what the query named, and a reference
+    broken into pieces is answered "yes" by a *different* document that happens to share a
+    prefix.
+
+    Repeats are dropped case-insensitively, keeping the first spelling, because presence is
+    matched case-insensitively and the list is read back to the caller by name.
+
+    This decides nothing about ranking. ``looks_like_identifier`` and the lexical-first
+    routing are untouched by it and must stay that way: they are a separate concern that the
+    retrieval benchmark is calibrated against.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for match in _REFERENCE_RUN.finditer(query):
+        token = match.group()
+        alphanumeric = [ch for ch in token if ch.isalnum()]
+        if not alphanumeric:
+            continue
+        has_letter = any(ch.isalpha() for ch in token)
+        has_digit = any(ch.isdigit() for ch in token)
+        if has_letter and has_digit and alphanumeric[0].isalpha():
+            qualifies = True
+        else:
+            qualifies = not has_letter and _BARE_DIGITS.search(token) is not None
+        folded = token.casefold()
+        if qualifies and folded not in seen:
+            seen.add(folded)
+            out.append(token)
+    return out
+
+
 def rrf_scores(ranked_lists: list[list[str]], k: int = RRF_K) -> dict[str, float]:
     """Reciprocal rank fusion scores: ``sum(1 / (k + rank))`` over the lists that contain an id.
 
