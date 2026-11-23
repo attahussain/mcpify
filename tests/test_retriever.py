@@ -10,7 +10,14 @@ import pytest
 from mcpify.config import Settings
 from mcpify.index import DocumentIndex
 from mcpify.models import Chunk
-from mcpify.retriever import _SNIPPET_LEAD, _SNIPPET_WIDTH, Retriever, fuse, snippet
+from mcpify.retriever import (
+    _SNIPPET_LEAD,
+    _SNIPPET_WIDTH,
+    Retriever,
+    _best_anchor,
+    fuse,
+    snippet,
+)
 
 APRIL_URI = "file:///reports/mr-2026-04.md"
 MARCH_URI = "file:///reports/mr-2026-03.md"
@@ -569,6 +576,83 @@ def test_space_free_script_snippet_is_bounded_and_anchored_on_the_match():
     assert "INS-2048" in got
     assert len(_body(got)) <= _SNIPPET_WIDTH
     assert not JAPANESE_TEXT.startswith(_body(got)[:40])  # not collapsed onto the opening
+
+
+# ---- anchoring cost ----
+
+
+def _reference_best_anchor(spans, width, lead):
+    """The original O(spans^2) anchor search, kept as the definition of the right answer.
+
+    Scoring and tie-breaking are the behaviour, not an implementation detail: the first span
+    with the highest distinct-term count wins, and ``snippet``'s output for every corpus
+    chunk depends on it. A faster search has to agree with this one on every input.
+    """
+    best_position, best_count = spans[0][0], -1
+    for position, _ in spans:
+        window_start = max(0, position - lead)
+        covered = {term for p, term in spans if window_start <= p < window_start + width}
+        if len(covered) > best_count:
+            best_position, best_count = position, len(covered)
+    return best_position
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_the_anchor_search_agrees_with_the_quadratic_definition(seed):
+    import random
+
+    rng = random.Random(seed)
+    vocabulary = [f"t{i}" for i in range(rng.randint(1, 6))]
+    positions = sorted(rng.randrange(0, rng.choice([200, 1200, 20000])) for _ in range(
+        rng.randint(1, 60)
+    ))
+    spans = [(position, rng.choice(vocabulary)) for position in positions]
+    expected = _reference_best_anchor(spans, _SNIPPET_WIDTH, _SNIPPET_LEAD)
+    assert _best_anchor(spans, _SNIPPET_WIDTH, _SNIPPET_LEAD) == expected
+
+
+def test_the_anchor_search_agrees_on_the_shapes_that_break_a_sliding_window():
+    """Hand-picked rather than random: the degenerate inputs a two-pointer scan gets wrong.
+
+    Every span at one position; spans at position 0 where ``position - lead`` clamps; a
+    window-sized gap exactly on the boundary; and one span, where the loop runs once.
+    """
+    width, lead = _SNIPPET_WIDTH, _SNIPPET_LEAD
+    cases = [
+        [(0, "a")],
+        [(0, "a"), (0, "b"), (0, "c")],
+        [(5, "a"), (5, "a"), (5, "b")],
+        [(0, "a"), (lead, "b"), (lead + width - 1, "c"), (lead + width, "d")],
+        [(10, "a"), (10 + width, "b"), (10 + 2 * width, "c")],
+        [(0, "a"), (1, "a"), (2, "a"), (3, "a")],
+        [(1000, "z"), (1000 + lead, "y")],
+    ]
+    for spans in cases:
+        assert _best_anchor(spans, width, lead) == _reference_best_anchor(spans, width, lead), spans
+
+
+def test_anchoring_many_matches_is_linear_rather_than_quadratic():
+    """Mutation this catches: restoring the inner ``{term for p, term in spans ...}`` pass,
+    which rebuilt a set over every span for every span.
+
+    Measured on the shipped code: 2.36 ms at 256 spans, 32.8 ms at 1,024, 496 ms at 4,096
+    and 2,059 ms at 8,192 -- a clean n^2, each doubling quadrupling the time. It is reachable
+    without an adversarial document: a 2,000-character chunk of short tokens against a query
+    naming most of them gives 667 spans, about 17 ms per hit and 162 ms per ten-hit search,
+    and "find passages like this one" with a pasted paragraph is an ordinary RAG pattern.
+
+    The bound is absolute and generous on purpose, like the guardrails suite's: the linear
+    version runs this in single-digit milliseconds, so there is a ~100x margin for slower
+    CI hardware, while the quadratic version is several seconds and fails outright.
+    """
+    import time
+
+    spans = [(i * 8, f"t{i % 64}") for i in range(8192)]
+    _best_anchor(spans[:16], _SNIPPET_WIDTH, _SNIPPET_LEAD)  # warm
+    start = time.perf_counter()
+    _best_anchor(spans, _SNIPPET_WIDTH, _SNIPPET_LEAD)
+    elapsed = time.perf_counter() - start
+    assert elapsed < 0.5, f"{len(spans)} spans took {elapsed * 1000:.0f} ms"
 
 
 def test_every_corpus_snippet_respects_the_width_bound(retriever, indexed_corpus):

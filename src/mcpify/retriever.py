@@ -241,11 +241,37 @@ def _best_anchor(spans: list[tuple[int, str]], width: int, lead: int) -> int:
     Scored over ``[position - lead, position - lead + width)`` -- the window ``_window`` will
     actually produce -- and not over ``[position, position + width)``, which would credit an
     anchor with terms that are then cut off the end of the snippet.
+
+    ``spans`` must be in ascending position order, which is what ``_match_spans`` returns:
+    the window is scored by sliding one over the spans rather than rebuilding a set over all
+    of them for each of them, and that is only correct on sorted input. The previous shape
+    was O(spans^2) -- 2.0 ms at 256 spans but 1,831 ms at 8,192 on this machine -- and a
+    chunk of short tokens against a query naming most of them reaches several hundred spans
+    without anything adversarial about it.
+
+    Ties go to the earliest position, as they did: the count has to be strictly greater to
+    move the anchor, and the spans are visited in order.
     """
     best_position, best_count = spans[0][0], -1
+    # Terms of spans[low:high], the spans inside the window being scored, with how many
+    # times each appears. Both bounds only ever move forward, because window_start and
+    # window_start + width are both non-decreasing over sorted positions.
+    covered: dict[str, int] = {}
+    low = high = 0
     for position, _ in spans:
         window_start = max(0, position - lead)
-        covered = {term for p, term in spans if window_start <= p < window_start + width}
+        window_end = window_start + width
+        while high < len(spans) and spans[high][0] < window_end:
+            term = spans[high][1]
+            covered[term] = covered.get(term, 0) + 1
+            high += 1
+        while low < len(spans) and spans[low][0] < window_start:
+            term = spans[low][1]
+            if covered[term] > 1:
+                covered[term] -= 1
+            else:
+                del covered[term]
+            low += 1
         if len(covered) > best_count:
             best_position, best_count = position, len(covered)
     return best_position
