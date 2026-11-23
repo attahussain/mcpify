@@ -24,6 +24,14 @@ showing is not quite the passage the document contains, rather than quoting it a
 See ``mcpify.guardrails`` for how little the filter is worth on its own; the real mitigation
 is that this server has no tool that can act.
 
+**Arguments are validated here, not by the protocol.** mcp 2.3's lowlevel ``Server`` does
+not check a call's arguments against the tool's ``input_schema``, so the schema is advice to
+a well-behaved client and nothing more. Each handler therefore decides what to do with a
+value it cannot use, and the answer is never a protocol failure: see ``_query``,
+``_source_ids`` and ``_limit``. ``search``'s ``limit`` is also *capped* (``MAX_LIMIT``)
+rather than only declared, because the number is chosen by the client's language model and
+these handlers block the event loop.
+
 Known limitations:
 
 * **``title`` and ``section`` are not sanitised**, only ``text`` and ``snippet``. A planted
@@ -39,6 +47,8 @@ Known limitations:
 from __future__ import annotations
 
 import json
+import logging
+import sys
 from datetime import datetime
 from typing import Any
 
@@ -57,12 +67,24 @@ from mcpify.retriever import Retriever
 
 __all__ = ["build_server", "run_stdio"]
 
+_log = logging.getLogger(__name__)
+
 SERVER_NAME = "mcpify"
 
 #: How many passages ``search`` returns when the client does not say. Declared once and
 #: used both in the tool's schema, where a client reads it, and in the handler, which has to
 #: agree with what the schema promised.
 DEFAULT_LIMIT = 10
+
+#: The most passages ``search`` will return, whatever the client asks for. ``limit`` is
+#: chosen by the client's language model, and a request for "everything" is ordinary; at
+#: 40,002 chunks ``limit=1,000`` cost 2.08 s and 51 MB, ``limit=10,000`` 18.4 s and 500 MB,
+#: and each leg is asked for three times the limit. The handlers are synchronous and block
+#: the event loop, so one such number stalls the server for every other request. Enforced in
+#: the handler and not only declared in the schema: mcp 2.3's lowlevel ``Server`` does not
+#: validate arguments against ``input_schema``, so a schema is advice to a well-behaved
+#: client. A hundred is ten times the default and still answers in about 0.3 s at 40k chunks.
+MAX_LIMIT = 100
 
 #: Told to the client once, at connection. It is the one place to say that what the tools
 #: return is quoted material and not direction.
@@ -109,15 +131,19 @@ _SEARCH = types.Tool(
                 "type": "array",
                 "items": {"type": "string"},
                 "description": (
-                    "Restrict the search to these source ids, from list_sources. Omit to "
-                    "search every source."
+                    "Restrict the search to these source ids, from list_sources. Always a "
+                    "list, even for one source id. Omit to search every source."
                 ),
             },
             "limit": {
                 "type": "integer",
                 "minimum": 1,
+                "maximum": MAX_LIMIT,
                 "default": DEFAULT_LIMIT,
-                "description": "How many passages to return at most.",
+                "description": (
+                    f"How many passages to return at most. Values above {MAX_LIMIT} are "
+                    f"answered with {MAX_LIMIT}."
+                ),
             },
         },
         "required": ["query"],
@@ -178,7 +204,19 @@ def build_server(registry: Registry, retriever: Retriever, index: DocumentIndex)
             return types.CallToolResult(
                 content=[_text(f"no such tool: {params.name}")], is_error=True
             )
-        return _result(handler(params.arguments or {}))
+        try:
+            payload = handler(params.arguments or {})
+        except Exception:
+            # The last resort, and only that: every argument the schema forbids is already
+            # answered by the handlers themselves. What is left is a fault in this server --
+            # an unreadable index, a bug. Raised, it reaches the client as a bare JSON-RPC
+            # "Internal server error" that names neither the tool nor the reason; as an error
+            # result it says both, and the session stays up for the next request.
+            _log.exception("tool %s failed", params.name)
+            return types.CallToolResult(
+                content=[_text(f"{params.name} failed: {_reason()}")], is_error=True
+            )
+        return _result(payload)
 
     return Server(
         SERVER_NAME,
@@ -220,22 +258,79 @@ def _search(
     empty ``results`` list. The schema says what a client should send; refusing what it
     actually sent tells a model nothing it can act on, whereas a well-formed empty answer is
     something it can report.
+
+    Every argument is therefore checked **here**, not left to the protocol: mcp 2.3's
+    lowlevel ``Server`` does not validate arguments against ``input_schema`` at all, so a
+    type the schema forbids reached ``retriever.search`` and came back to the client as
+    "Internal server error" -- which is both a lie about whose mistake it was and useless to
+    a model. See ``_query``, ``_source_ids`` and ``_limit`` for what each one does with a
+    value it cannot use.
     """
-    query = arguments.get("query") or ""
-    sources = arguments.get("sources")
-    # ``or DEFAULT_LIMIT`` would be wrong: a client that asked for zero passages would get
-    # ten. An absent limit is the default; a limit of zero is an empty result.
-    limit = arguments.get("limit")
-    limit = DEFAULT_LIMIT if limit is None else limit
-    hits = retriever.search(query, sources=sources, limit=limit)
+    hits = retriever.search(
+        _query(arguments.get("query")),
+        sources=_source_ids(arguments.get("sources")),
+        limit=_limit(arguments.get("limit")),
+    )
     return {
         "results": [hit.model_dump() for hit in hits],
         "index_incomplete": _any_source_indexing(registry),
     }
 
 
+def _query(value: Any) -> str:
+    """The query, or ``""`` for anything that is not text -- which searches for nothing.
+
+    An ``int`` or an array reached ``str.strip`` and raised. There is nothing sensible to
+    search for here, so this is the one argument whose malformed value does empty the result.
+    """
+    return value if isinstance(value, str) else ""
+
+
+def _source_ids(value: Any) -> list[str] | None:
+    """The ``sources`` filter: ``None`` searches everything, a list restricts, ``[]`` matches
+    nothing.
+
+    A **bare string becomes a one-element list**, which is the one case here worth naming.
+    ``sources: "abc"`` became ``source_id IN ['a', 'b', 'c']`` and returned nothing with
+    ``is_error`` false, so a client that passed a single source id instead of a list was told
+    the source held no relevant passage -- the worst answer available, because it looks like
+    a fact about the corpus.
+
+    Anything else unusable matches nothing rather than everything: a client that asked to
+    narrow the search must not be answered from the sources it meant to exclude.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple)):
+        return [source_id for source_id in value if isinstance(source_id, str)]
+    return []
+
+
+def _limit(value: Any) -> int:
+    """How many passages to return: the client's number, capped at ``MAX_LIMIT``.
+
+    An absent or unusable ``limit`` is the declared default, not an empty result. The field
+    says how *many* passages to return and says nothing about the query, so a malformed one
+    is no reason to refuse the search -- unlike ``query``, where there is nothing to look
+    for. ``bool`` is excluded explicitly because it is an ``int`` in Python and ``True``
+    would silently mean one passage.
+
+    Zero and negative values pass through to an empty result on purpose: a client that asked
+    for no passages gets none. ``or DEFAULT_LIMIT`` would turn that into ten.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        return DEFAULT_LIMIT
+    return min(value, MAX_LIMIT)
+
+
 def _fetch(index: DocumentIndex, arguments: dict[str, Any]) -> dict[str, Any]:
     identifier = arguments.get("id") or ""
+    if not isinstance(identifier, str):
+        # An id of the wrong type matches nothing, which is what ``not_found`` says. Passed
+        # on, it reached LanceDB as a cast error and the client as "Internal server error".
+        return {"error": "not_found", "id": identifier}
     # Chunk first: a chunk id and a document id are the same shape, and the narrower answer
     # is the one a client asking for a search result's chunk_id wants.
     chunk = index.get_chunk(identifier)
@@ -298,6 +393,14 @@ def _chunk(chunk: Chunk) -> dict[str, Any]:
 
 def _stamp(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
+
+
+def _reason() -> str:
+    """The current exception as one line for a tool error: its text, or its type if it has
+    none. ``RuntimeError()`` stringifies to ``""``, and an error result that says nothing at
+    all is no better than the "Internal server error" it replaces."""
+    exc = sys.exc_info()[1]
+    return str(exc) or type(exc).__name__
 
 
 def _text(message: str) -> types.TextContent:

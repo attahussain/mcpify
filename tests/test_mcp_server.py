@@ -30,7 +30,7 @@ from mcpify.config import Settings
 from mcpify.embeddings import Embedder
 from mcpify.index import DocumentIndex
 from mcpify.ingest import Ingestor, document_id
-from mcpify.mcp_server import DEFAULT_LIMIT, build_server, run_stdio
+from mcpify.mcp_server import DEFAULT_LIMIT, MAX_LIMIT, build_server, run_stdio
 from mcpify.registry import Registry
 from mcpify.retriever import Retriever
 
@@ -589,6 +589,153 @@ async def test_fetch_of_an_unknown_id_is_an_answer_and_not_an_error_result(
 async def test_fetch_on_an_empty_index_is_not_found(mcp_client_empty):
     # Review Focus 5: an index with no table at all, not merely an empty one.
     assert (await mcp_client_empty.call("fetch", id="anything"))["error"] == "not_found"
+
+
+# ---- arguments the schema forbids, which the MCP layer does not check -------------------
+#
+# mcp 2.3's lowlevel Server does not validate arguments against input_schema at all, so the
+# schema is advice to a client and nothing more. Every type below reached retriever.search or
+# LanceDB and came back to the client as a JSON-RPC "Internal server error" -- against
+# _search's own promise of "an empty result, never a failure".
+
+
+def _record_search_limits(monkeypatch):
+    """Every ``limit`` the handler passes down to the retriever, as a growing list."""
+    from mcpify.retriever import Retriever
+
+    real = Retriever.search
+    seen: list[object] = []
+
+    def recording(self, query, sources=None, limit=10):
+        seen.append(limit)
+        return real(self, query, sources=sources, limit=limit)
+
+    monkeypatch.setattr(Retriever, "search", recording)
+    return seen
+
+
+async def test_search_clamps_a_limit_no_one_should_have_asked_for(
+    mcp_client, indexed_source, monkeypatch
+):
+    """``limit`` is chosen by the client's language model, and "give me everything" is an
+    entirely plausible thing for one to emit. Measured at 40,002 chunks: limit=1,000 is
+    2.08 s and 51 MB, limit=10,000 is 18.4 s and 500 MB, limit=100,000 is 23.1 s and 649 MB
+    -- and the handlers block the event loop, so one such number makes the server answer
+    nobody. The ceiling is enforced here and not only declared in the schema, because mcp
+    2.3 does not validate against input_schema.
+
+    Asserted on what the handler *asks for* rather than on how many results come back: the
+    fixture index holds a handful of chunks, so the result length is the same either way and
+    an assertion on it would pass with no ceiling at all.
+    """
+    asked = _record_search_limits(monkeypatch)
+    for requested in (1_000, 10_000, 100_000, 2**63):
+        await mcp_client.call("search", query="heat", limit=requested)
+    assert asked == [MAX_LIMIT] * 4
+
+
+async def test_search_honours_a_limit_below_the_ceiling_exactly(
+    mcp_client, indexed_source, monkeypatch
+):
+    asked = _record_search_limits(monkeypatch)
+    for requested in (1, 2, DEFAULT_LIMIT, MAX_LIMIT):
+        await mcp_client.call("search", query="heat", limit=requested)
+    assert asked == [1, 2, DEFAULT_LIMIT, MAX_LIMIT]
+
+
+async def test_the_search_schema_declares_the_ceiling(mcp_client):
+    # A client that reads the schema should not have to discover the ceiling by hitting it.
+    schema = {t.name: t.input_schema for t in await mcp_client.list_tools()}["search"]
+    assert schema["properties"]["limit"]["maximum"] == MAX_LIMIT
+    assert MAX_LIMIT >= DEFAULT_LIMIT
+
+
+@pytest.mark.parametrize("requested", ["3", 2.7, True, [], {}, "many", -1.5])
+async def test_an_off_type_limit_falls_back_to_the_default(
+    mcp_client, indexed_source, monkeypatch, requested
+):
+    """``'3'`` raised TypeError on ``limit <= 0`` and ``2.7`` on the result slice. The field
+    says how *many* passages to return; a malformed one says nothing about the query, so the
+    query is answered at the declared default rather than refused.
+    """
+    asked = _record_search_limits(monkeypatch)
+    answer = await mcp_client.call("search", query="heat", limit=requested)
+    assert asked == [DEFAULT_LIMIT]
+    assert len(answer["results"]) <= DEFAULT_LIMIT
+
+
+@pytest.mark.parametrize("query", [42, 2.5, ["heat"], {"q": "heat"}, True])
+async def test_an_off_type_query_is_an_empty_result_not_a_failure(
+    mcp_client, indexed_source, query
+):
+    answer = await mcp_client.call("search", query=query)
+    assert answer["results"] == []
+    assert answer["index_incomplete"] is False
+
+
+async def test_a_single_source_id_sent_as_a_string_searches_that_source(
+    mcp_client, indexed_source, indexed_folder
+):
+    """The worst case of the family, because it is the one that does *not* error. A bare
+    string became ``source_id IN ['a', 'b', 'c']``, so a client passing one source id
+    instead of a one-element list was told the source holds nothing relevant, with
+    ``is_error`` false and no way to tell that from a genuinely empty source.
+    """
+    answer = await mcp_client.call("search", query="heat index", sources=indexed_source.id)
+    hit = _hit_for(answer["results"], _uri(indexed_folder, "a_heat.md"))
+    assert hit["source_id"] == indexed_source.id
+    assert {h["source_id"] for h in answer["results"]} == {indexed_source.id}
+
+
+@pytest.mark.parametrize("sources", [[None], [1], [{}], [["x"]], 7, {}, True, 2.5])
+async def test_unusable_sources_match_nothing_rather_than_failing(
+    mcp_client, indexed_source, sources
+):
+    # Matching nothing, not matching everything: a client that asked to narrow the search
+    # must not be answered from sources it excluded because its argument was malformed.
+    answer = await mcp_client.call("search", query="heat", sources=sources)
+    assert answer["results"] == []
+
+
+async def test_a_sources_list_keeps_the_ids_that_are_usable(
+    mcp_client, indexed_source, indexed_folder
+):
+    answer = await mcp_client.call(
+        "search", query="heat index", sources=[None, indexed_source.id, 7]
+    )
+    assert _hit_for(answer["results"], _uri(indexed_folder, "a_heat.md"))
+
+
+@pytest.mark.parametrize("identifier", [7, 2.5, ["x"], {"a": 1}, True])
+async def test_fetch_of_an_off_type_id_is_not_found_rather_than_a_failure(
+    mcp_client, indexed_source, identifier
+):
+    # ``fetch id=123`` reached LanceDB as "Cannot cast string '9773...' to Int64".
+    raw = await mcp_client.call_raw("fetch", id=identifier)
+    assert not raw.is_error
+    assert raw.structured_content["error"] == "not_found"
+
+
+async def test_an_unexpected_handler_failure_is_a_tool_error_and_leaves_the_session_up(
+    mcp_client, indexed_source, monkeypatch
+):
+    """A fault inside a handler is this server's problem, not the protocol's. Raised, it
+    reaches the client as a bare "Internal server error" with no tool named and no reason;
+    as an error result it says what failed, and the next request still works.
+    """
+    from mcpify.retriever import Retriever
+
+    monkeypatch.setattr(
+        Retriever,
+        "search",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("the index is on fire")),
+    )
+    raw = await mcp_client.call_raw("search", query="heat")
+    assert raw.is_error
+    assert "search" in raw.content[0].text and "on fire" in raw.content[0].text
+
+    monkeypatch.undo()
+    assert (await mcp_client.call("search", query="heat"))["results"]
 
 
 # ---- a running server sees an ingest that happens after it started ----------------------
