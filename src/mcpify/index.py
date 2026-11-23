@@ -335,6 +335,47 @@ class DocumentIndex:
         rows = builder.limit(limit).select(_VECTOR_COLUMNS).to_arrow().to_pylist()
         return [(_to_chunk(r), 1.0 - float(r["_distance"])) for r in rows]
 
+    def texts_containing(
+        self, substring: str, sources: list[str] | None, limit: int
+    ) -> list[str]:
+        """Up to ``limit`` chunk texts that contain ``substring``, ignoring case.
+
+        A **substring** match on the ``text`` column, pushed down as a bound-literal
+        predicate, and deliberately not a full-text query. The full-text index tokenises
+        ``VC-2026-9999`` into ``vc``/``2026``/``9999``, every one of which occurs in a corpus
+        holding ``VC-2026-0700``, so BM25 reports a reference the corpus does not contain as
+        present. This is what the relevance floor (``mcpify.retriever``) asks when it has to
+        be right rather than fast; the word-boundary decision is the caller's, over the texts
+        this returns.
+
+        Scoped by the same ``sources`` filter a search used: ``None`` searches everything, a
+        list restricts, and an empty list matches nothing. ``limit`` bounds how much text one
+        call can pull into memory -- a token that is a substring of most of the corpus would
+        otherwise materialise most of the corpus -- so a caller must treat a full result as
+        "at least this many" and not as "all of them".
+
+        A read, like every other method in this section: no index is created, nothing is
+        optimized, and no table version is published.
+        """
+        table = self._current_table()
+        if table is None or limit <= 0 or not substring:
+            return []
+        predicate = col(_FTS_COLUMN).lower().contains(lit(substring.lower()))
+        scope = self._sources_predicate(sources)
+        if scope is False:
+            return []
+        if scope is not None:
+            predicate = scope & predicate
+        rows = (
+            table.search()
+            .where(predicate)
+            .select([_FTS_COLUMN])
+            .limit(limit)
+            .to_arrow()
+            .to_pylist()
+        )
+        return [row[_FTS_COLUMN] for row in rows]
+
     # ---- helpers ----
 
     @staticmethod

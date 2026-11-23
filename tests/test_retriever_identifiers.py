@@ -33,6 +33,7 @@ from mcpify.retriever import (
     _lexical_first_scores,
     fuse,
     looks_like_identifier,
+    reference_tokens,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures" / "near_identical"
@@ -250,10 +251,42 @@ def test_prose_query_is_not_routed_to_the_lexical_first_path(retriever, near_ide
 def test_identifier_query_with_no_keyword_match_falls_back_to_the_vector_order(
     retriever, index, near_identical_corpus
 ):
+    """The query is digits-first on purpose, and that is what keeps it out of the floor.
+
+    This used to be asked with ``INS-9999``, which the relevance floor now vetoes -- see
+    ``test_an_identifier_nothing_carries_is_vetoed_rather_than_answered_from_vectors`` below
+    and ``tests/test_relevance_floor.py``. The ranking path still has to be measured, so the
+    query here is one the two predicates read differently: ``looks_like_identifier`` is true
+    because of the four-digit run, while ``reference_tokens`` names nothing, because digits
+    before letters is a quantity rather than a reference. So it is routed lexical-first, has
+    no keyword hit for BM25 to lead with, and no reference whose absence could veto it.
+    """
     limit = 5
-    keyword, semantic = _as_search_sees_them(index, "INS-9999", limit)
+    query = "9999-INS"
+    assert looks_like_identifier(query) is True
+    assert reference_tokens(query) == [], "no reference named, so the floor cannot fire"
+    keyword, semantic = _as_search_sees_them(index, query, limit)
     assert keyword == [], "an identifier nothing carries: BM25 really does cut it off"
-    assert [hit.chunk_id for hit in retriever.search("INS-9999", limit=limit)] == semantic[:limit]
+    assert [hit.chunk_id for hit in retriever.search(query, limit=limit)] == semantic[:limit]
+
+
+def test_an_identifier_nothing_carries_is_vetoed_rather_than_answered_from_vectors(
+    retriever, index, near_identical_corpus
+):
+    """Ruling 14, on this corpus: ``INS-9999`` no longer returns twenty sibling reports.
+
+    This is the behaviour change the relevance floor made here, recorded where the old
+    behaviour was recorded. The premises matter: BM25 finds nothing, the vector leg finds
+    ten passages regardless -- it is a thresholdless flat scan -- and those ten are what a
+    model asked about a report that does not exist used to be handed.
+    """
+    keyword, semantic = _as_search_sees_them(index, "INS-9999", 5)
+    assert keyword == []
+    assert len(semantic) >= 5, "the vector leg would have answered, and did"
+
+    outcome = retriever.search_outcome("INS-9999", limit=5)
+    assert outcome.hits == []
+    assert outcome.missing_references == ("INS-9999",)
 
 
 # ---- the guards Task 6 added still hold on the identifier path ----

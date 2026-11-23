@@ -13,6 +13,16 @@ cannot tell apart; letting that noise vote can push the exact match down. Such q
 (see ``looks_like_identifier``) are therefore ranked lexical-first: the BM25 order leads and
 the vector results are appended below it rather than fused into it.
 
+One thing can stop a ranked list from reaching the caller, and it is not a score. ``search``
+had no way to say "nothing matches": RRF scores depend only on rank, so the top hit of a
+query this corpus cannot answer scores exactly like the top hit of one it answers perfectly.
+The **relevance floor** (``Retriever.search_outcome``, ``reference_tokens``) answers the one
+case where that is dangerous and can be settled exactly -- a query naming a document that
+does not exist -- by asking whether the reference it named is in the sources being searched,
+and returning nothing, by name, when it is not. It is a veto, not a threshold: a cosine floor
+and a term-coverage floor were both measured on the eval corpus and refuted. A query that
+names no reference is never touched by it.
+
 Design notes that matter to callers:
 
 * ``fuse`` is pure: lists of chunk ids in, a fused list of chunk ids out. It touches no
@@ -34,6 +44,8 @@ Design notes that matter to callers:
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 
 from mcpify.guardrails import strip_injected_instructions
 from mcpify.index import DocumentIndex
@@ -49,6 +61,16 @@ RRF_K = 60
 #: and costs a wider scan on every query. The floor keeps small limits from over-narrowing.
 _OVERFETCH = 3
 _MIN_CANDIDATES = 10
+
+#: How many substring matches the authoritative presence check will look at before it gives
+#: up and reports the reference as present. It is reached only by a query whose reference is
+#: absent from every candidate the search already fetched, which in practice means a rare
+#: token; over the 124 queries of the eval sets the widest match set was 193 rows at 421
+#: chunks, and that one ("2026") is in the candidates of every query that names it. The bound
+#: is there so a token that is a substring of most of a large corpus cannot pull most of that
+#: corpus into memory. Hitting it is reported as *present*: a scan that did not look far
+#: enough knows nothing, and the floor must never suppress an answer on a guess.
+_PRESENCE_SCAN = 256
 
 _SNIPPET_WIDTH = 240
 _SNIPPET_LEAD = 40
@@ -130,6 +152,21 @@ def reference_tokens(query: str) -> list[str]:
     return out
 
 
+def _mention(token: str) -> re.Pattern[str]:
+    """Matches ``token`` where a word boundary allows, case-insensitively.
+
+    Presence is **lenient**, and this too is measured rather than preferred. A hyphen is not
+    a word character, so ``2024`` is found inside ``2024-safety-review`` -- which is a
+    document the corpus really has, and a question about it is one the corpus really answers.
+    Treating a hyphen as a boundary rejected one more absent reference in calibration (11 of
+    12 rather than 10) at the cost of one FALSE FIRE on exactly that question. Returning junk
+    for a question the corpus cannot answer is a smaller failure than returning nothing for
+    one it can, so the looser rule wins and the two misses it accepts are recorded in the
+    benchmark by name.
+    """
+    return re.compile(rf"(?<!\w){re.escape(token)}(?!\w)", re.IGNORECASE)
+
+
 def rrf_scores(ranked_lists: list[list[str]], k: int = RRF_K) -> dict[str, float]:
     """Reciprocal rank fusion scores: ``sum(1 / (k + rank))`` over the lists that contain an id.
 
@@ -193,9 +230,31 @@ def _lexical_first_scores(
     return rrf_scores([[*lexical, *semantic]], k)
 
 
+@dataclass(frozen=True, slots=True)
+class SearchOutcome:
+    """What one search found, and -- when it found nothing -- why.
+
+    ``missing_references`` is non-empty only when the relevance floor vetoed the search: the
+    query named at least one reference and **none** of them is anywhere in the sources that
+    were searched. It is the difference between "this corpus does not contain SOP-1099" and
+    "nothing was indexed", and only the first of those is something a caller can report.
+
+    An ordinary empty result -- an empty query, a non-positive limit, an empty index, a
+    source filter that matches nothing -- leaves it empty. Absence of evidence is not the
+    same claim, and the floor declines to make it.
+    """
+
+    hits: list[SearchHit] = field(default_factory=list)
+    missing_references: tuple[str, ...] = ()
+
+
 class Retriever:
     """Searches a :class:`DocumentIndex` with BM25 and vectors at once, fusing the two -- or,
-    for an identifier query, leading with the keyword ranking."""
+    for an identifier query, leading with the keyword ranking.
+
+    One thing can stop a result list that the ranking produced from reaching the caller: the
+    relevance floor. See :meth:`search_outcome`.
+    """
 
     def __init__(self, index: DocumentIndex) -> None:
         self._index = index
@@ -217,12 +276,51 @@ class Retriever:
         An empty or whitespace-only query, a non-positive ``limit`` and an index with nothing in
         it all return an empty list.
         """
+        return self.search_outcome(query, sources=sources, limit=limit).hits
+
+    def search_outcome(
+        self, query: str, sources: list[str] | None = None, limit: int = 10
+    ) -> SearchOutcome:
+        """:meth:`search`, plus the reason an empty result is empty.
+
+        The ranking is exactly :meth:`search`'s -- this is the method that computes it, and
+        ``search`` returns its hits. What this adds is the **relevance floor**: if the query
+        names one or more references (``reference_tokens``) and not one of them appears
+        anywhere in the sources being searched, the result list is replaced with nothing and
+        the references are named in ``missing_references``.
+
+        Why a veto and not a score threshold. RRF scores are a function of rank alone, so the
+        top hit of a query this corpus cannot answer scores exactly like the top hit of one it
+        answers perfectly, and a cosine or term-coverage threshold was measured on the eval
+        corpus and refuted (gold cosines 0.5926-0.8841 against up to 0.8446 for unanswerable
+        queries; coverage at 0.50 cuts 29 of 86 real answers). The veto makes no estimate: it
+        asks whether the thing the query named is there. It is also narrow by construction --
+        a query that names no reference is never affected, which is every prose query -- and
+        the floor therefore does not pretend to know when an ordinary question has no answer.
+
+        **It cannot change an order.** The floor runs after the candidates are fetched and
+        before the hits are built, and its only two outcomes are "the ranking, unchanged" and
+        "nothing". The shipped retrieval numbers are what say so: they must not move.
+
+        An empty result that is *not* the floor leaves ``missing_references`` empty -- see
+        :class:`SearchOutcome` -- including the case where the search found no candidate at
+        all. "No document contains SOP-1099" is a claim about a corpus, and an index with
+        nothing in it, or a ``sources`` filter matching no source, is not a corpus to make it
+        about.
+        """
         if limit <= 0 or not query.strip():
-            return []
+            return SearchOutcome()
         candidates = max(limit * _OVERFETCH, _MIN_CANDIDATES)
         lexical = self._index.bm25(query, limit=candidates, sources=sources)
         semantic = self._index.vector(query, limit=candidates, sources=sources)
         chunks: dict[str, Chunk] = {c.chunk_id: c for c, _ in (*lexical, *semantic)}
+        if not chunks:
+            return SearchOutcome()
+        missing = self._missing_references(
+            query, sources, [chunk.text for chunk in chunks.values()]
+        )
+        if missing:
+            return SearchOutcome(missing_references=missing)
         lexical_ids = [c.chunk_id for c, _ in lexical]
         semantic_ids = [c.chunk_id for c, _ in semantic]
         # Keyword list first on both paths: it leads outright on one, and on the other it is
@@ -232,10 +330,68 @@ class Retriever:
             if looks_like_identifier(query)
             else rrf_scores([lexical_ids, semantic_ids], RRF_K)
         )
-        return [
-            _hit(chunks[chunk_id], query, scores[chunk_id])
-            for chunk_id in _ranked(scores)[:limit]
+        return SearchOutcome(
+            hits=[
+                _hit(chunks[chunk_id], query, scores[chunk_id])
+                for chunk_id in _ranked(scores)[:limit]
+            ]
+        )
+
+    def _missing_references(
+        self, query: str, sources: list[str] | None, candidate_texts: Iterable[str]
+    ) -> tuple[str, ...]:
+        """The references ``query`` names that are in none of the searched sources.
+
+        Empty unless **every** reference named is absent: one that is present means the query
+        reached something it asked for, and the floor has no business in the rest of it.
+
+        Two stages, in this order, because the first is free and the second is not:
+
+        1. the candidate chunks the search has already fetched. This resolves every ordinary
+           reference lookup, since the chunk carrying the reference is the one BM25 just
+           returned at rank 1, and it costs one regex pass over text already in memory.
+        2. only for a reference absent from those, an authoritative look across the whole of
+           the searched sources (``DocumentIndex.texts_containing``). Without this the veto
+           would fire whenever the right document merely missed the candidate cut, which is
+           the same failure it exists to prevent, pointed the other way.
+
+        Stage two matches a substring in the index and the word boundary here. It must not be
+        a full-text query: the full-text index tokenises ``VC-2026-9999`` into
+        ``vc``/``2026``/``9999``, all of which a corpus holding ``VC-2026-0700`` contains, so
+        BM25 would report an absent reference as present. A substring match is a superset of
+        a word-boundary match, so the two stages agree on what "present" means and the cheap
+        one can never contradict the authoritative one.
+        """
+        named = [(token, _mention(token)) for token in reference_tokens(query)]
+        if not named:
+            return ()
+        texts = list(candidate_texts)
+        unseen = [
+            (token, pattern)
+            for token, pattern in named
+            if not any(pattern.search(text) for text in texts)
         ]
+        if len(unseen) < len(named):
+            return ()
+        for token, pattern in unseen:
+            if self._indexed_anywhere(token, pattern, sources):
+                return ()
+        return tuple(token for token, _ in unseen)
+
+    def _indexed_anywhere(
+        self, token: str, pattern: re.Pattern[str], sources: list[str] | None
+    ) -> bool:
+        """Whether ``token`` occurs in any chunk of the searched sources.
+
+        A scan that filled its bound (``_PRESENCE_SCAN``) without a word-boundary match is
+        reported as **present**, not absent: it means there is more text matching the
+        substring than was looked at, so absence was never established, and the floor does
+        not suppress an answer on something it did not establish.
+        """
+        texts = self._index.texts_containing(token, sources=sources, limit=_PRESENCE_SCAN)
+        if any(pattern.search(text) for text in texts):
+            return True
+        return len(texts) >= _PRESENCE_SCAN
 
 
 def _hit(chunk: Chunk, query: str, score: float) -> SearchHit:
