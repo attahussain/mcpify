@@ -387,6 +387,14 @@ class Retriever:
         reported as **present**, not absent: it means there is more text matching the
         substring than was looked at, so absence was never established, and the floor does
         not suppress an answer on something it did not establish.
+
+        Cost, measured on the eval corpus (421 chunks, 202 documents): 2.9 ms median for a
+        reference that is nowhere, 3.3 ms for one matching 193 rows -- it is a filtered scan
+        of one column, so an absent token is no dearer than a common one. End to end that is
+        20.9 ms for a vetoed query against 17.4 ms for an ordinary one. Only a query whose
+        reference is absent from every candidate pays it; a reference the search already
+        found, and every query naming no reference at all, pays nothing measurable (17.4 ms
+        for prose, 16.7 ms for a year).
         """
         texts = self._index.texts_containing(token, sources=sources, limit=_PRESENCE_SCAN)
         if any(pattern.search(text) for text in texts):

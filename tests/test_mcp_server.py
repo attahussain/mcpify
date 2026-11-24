@@ -875,6 +875,12 @@ async def test_serving_does_not_change_the_registry_or_the_index(
     await mcp_client.call("fetch", id=known_chunk_id)
     await mcp_client.call("fetch", id=known_doc_id)
     await mcp_client.call("fetch", id="missing")
+    # And a search that reaches the relevance floor's authoritative scan, which is the one
+    # read added since this test was written and the one with a write path near it: it goes
+    # through DocumentIndex, where every other method that touches the table can create an
+    # index or publish a version. SOP-1099 is in no document, so the scan really runs rather
+    # than being short-circuited by a hit among the candidates.
+    assert (await mcp_client.call("search", query="what does SOP-1099 require"))["no_match"]
     # A new table version is how every LanceDB write shows up, so this catches a write even
     # if it changed no row -- an optimize, a compaction, an upsert of identical data.
     assert (index.count(), index._table.version) == (before_rows, before_version)
