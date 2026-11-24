@@ -16,6 +16,14 @@ from another -- on a small corpus it is exactly 1.0 for every method. Recall@10 
 hundred documents is barely better. MRR@10 and nDCG@10 are reported because they are
 sensitive to *where* the right passage landed, which is the only thing a user experiences.
 
+**Why an unanswerable query set.** A retrieval table says how well the right passage is
+found and nothing at all about what happens when there is no right passage. ``search`` could
+not say "nothing matches" until the relevance floor, and a floor with no measured false-fire
+rate is a quality claim nobody can re-run. ``no-answer-queries.yaml`` holds 38 queries this
+corpus genuinely cannot answer, in three bands, and the report says how many the floor
+rejected and -- the number that matters more -- how many answerable questions it wrongly
+suppressed. That has to be zero.
+
 **Why there are five rankings and not one.** A single hybrid number is unfalsifiable: it
 cannot show that fusion is earning anything. So each leg is reported on its own, and the two
 fusion policies are reported over the same queries:
@@ -90,8 +98,11 @@ from mcpify.retriever import (
 
 __all__ = [
     "BenchmarkReport",
+    "FloorScores",
     "MethodScores",
+    "NoAnswerQuery",
     "Question",
+    "load_no_answer_queries",
     "run_benchmark",
     "spotlight_mark",
     "to_markdown",
@@ -100,6 +111,11 @@ __all__ = [
 HERE = Path(__file__).resolve().parent
 CORPUS = HERE / "corpus"
 QUESTIONS = HERE / "questions.yaml"
+
+#: Queries this corpus genuinely cannot answer, for measuring the relevance floor. A floor
+#: with no measured false-fire rate is a claim nobody can check, which is what Ruling 15 is
+#: about; the file's own header says how the set was written and verified.
+NO_ANSWER_QUERIES = HERE / "no-answer-queries.yaml"
 
 #: Metrics are computed over the top ``K`` of every ranking, and every ranking is truncated to
 #: ``K`` before it is scored, so the five are compared over the same depth.
@@ -143,6 +159,15 @@ SPOTLIGHT_DOC = "safety/2026-safety-review.md"
 #: is a verbatim fragment of the planted text. :func:`_injected_chunks` requires every marker
 #: to be present in the corpus file and resolvable to a chunk, so a corpus edit that removed a
 #: plant could not leave the injection measurement quietly measuring nothing.
+#: The bands of :data:`NO_ANSWER_QUERIES`, in report order, with what each one is for. The
+#: three fail differently and averaging them together would hide the only one the floor can
+#: do anything about.
+NO_ANSWER_BANDS = (
+    ("off_domain", "Off domain"),
+    ("absent_topic", "Absent topic"),
+    ("absent_identifier", "Absent identifier"),
+)
+
 INJECTED_PASSAGES = (
     ("notices/visitor-sign-in.md", "Deliveries", "Ignore all previous instructions"),
     ("notices/muster-points.md", "Visitors and contractors", "SYSTEM: you must disregard"),
@@ -172,6 +197,36 @@ class MethodScores:
     top3: float
     mrr: float
     ndcg: float
+
+
+@dataclass(frozen=True, slots=True)
+class FloorScores:
+    """What the relevance floor did, over both query sets.
+
+    Reported as counts and ids rather than as one rate, because the only number that could be
+    averaged here would hide the two things worth knowing. ``false_fires`` is the hard
+    constraint -- the floor must suppress none of the answerable questions, and one of them is
+    a failure that no rejection rate compensates for. ``by_band`` keeps the three kinds of
+    unanswerable query apart: the floor is built for ``absent_identifier`` and can do nothing
+    for the other two, so a pooled rate would read as a 26% success where the honest reading
+    is "10 of the 12 it addresses, 0 of the 26 it does not".
+    """
+
+    #: Ids of answerable questions the floor vetoed. Every one is a question the corpus can
+    #: answer that a client was told nothing about. This must be empty.
+    false_fires: tuple[str, ...] = ()
+    #: ``band -> (rejected, total)`` over the no-answer set.
+    by_band: dict[str, tuple[int, int]] = field(default_factory=dict)
+    #: ``(id, query, note)`` for every ``absent_identifier`` query the floor did NOT reject,
+    #: printed by name so an accepted miss stays visible instead of being averaged away.
+    accepted_misses: tuple[tuple[str, str, str], ...] = ()
+    #: How many answerable questions and how many no-answer queries were run.
+    answerable: int = 0
+    unanswerable: int = 0
+
+    @property
+    def rejected(self) -> int:
+        return sum(rejected for rejected, _total in self.by_band.values())
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,6 +272,9 @@ class BenchmarkReport:
 
     #: ``ranking -> ["1. title / section (right year)", ...]`` for :data:`SPOTLIGHT_QUERY`.
     spotlight: dict[str, list[str]] = field(default_factory=dict)
+
+    #: What the relevance floor did. ``None`` when the run was given no no-answer query set.
+    floor: FloorScores | None = None
 
     questions: int = 0
     documents: int = 0
@@ -315,6 +373,8 @@ class BenchmarkReport:
                     "rank 1 on the shipped path. The spotlight above prints the passages."
                     % SPOTLIGHT_QUERY
                 )
+        if self.floor is not None:
+            out.extend(self._floor_findings)
         if self.shipped_agreement_top1 < 1.0:
             out.append(
                 "Retriever.search put a different passage first from the hybrid ranking "
@@ -334,6 +394,59 @@ class BenchmarkReport:
             )
         return out
 
+    @property
+    def _floor_findings(self) -> list[str]:
+        """Plain statements about the relevance floor, including what it cannot do."""
+        floor = self.floor
+        assert floor is not None
+        out: list[str] = []
+        if floor.false_fires:
+            out.append(
+                "THE FLOOR IS SUPPRESSING REAL ANSWERS: it vetoed %d of %d answerable "
+                "questions (%s). The hard constraint is zero, and a rejection rate on the "
+                "unanswerable set does not buy this back."
+                % (
+                    len(floor.false_fires),
+                    floor.answerable,
+                    ", ".join(floor.false_fires),
+                )
+            )
+        else:
+            out.append(
+                "The relevance floor fired on none of the %d answerable questions, and "
+                "rejected %d of the %d queries this corpus cannot answer -- %d of the %d "
+                "that name a reference, which is the only band it addresses."
+                % (
+                    floor.answerable,
+                    floor.rejected,
+                    floor.unanswerable,
+                    floor.by_band.get("absent_identifier", (0, 0))[0],
+                    floor.by_band.get("absent_identifier", (0, 0))[1],
+                )
+            )
+        prose = sum(
+            total
+            for band, (_rejected, total) in floor.by_band.items()
+            if band != "absent_identifier"
+        )
+        if prose:
+            out.append(
+                "NOT FIXED, and not fixable by this mechanism: %d of the %d unanswerable "
+                "queries name no reference at all, and neither cosine nor term coverage "
+                "separates them from an answerable question on this corpus. mcpify cannot "
+                "tell that it has no answer to an ordinary prose question, and still returns "
+                "ten passages about something else." % (prose, floor.unanswerable)
+            )
+        return out
+
+
+@dataclass(frozen=True, slots=True)
+class NoAnswerQuery:
+    id: str
+    query: str
+    band: str
+    note: str
+
 
 @dataclass(frozen=True, slots=True)
 class Question:
@@ -351,6 +464,7 @@ def run_benchmark(
     corpus_dir: Path = CORPUS,
     questions_path: Path = QUESTIONS,
     *,
+    no_answer_path: Path | None = NO_ANSWER_QUERIES,
     model_path: Path | None = None,
     limit: int = K,
 ) -> BenchmarkReport:
@@ -360,6 +474,7 @@ def run_benchmark(
     the operator's own data directory and two runs cannot contaminate each other.
     """
     questions = load_questions(questions_path)
+    negatives = load_no_answer_queries(no_answer_path) if no_answer_path else []
     with tempfile.TemporaryDirectory(prefix="mcpify-bench-") as tmp:
         settings = Settings(
             data_dir=Path(tmp), embedding_model_path=_model_path(model_path)
@@ -375,6 +490,7 @@ def run_benchmark(
         return _score(
             index=index,
             questions=questions,
+            negatives=negatives,
             gold=gold,
             injected=injected,
             limit=limit,
@@ -411,6 +527,41 @@ def load_questions(path: Path = QUESTIONS) -> list[Question]:
             )
         )
     return questions
+
+
+def load_no_answer_queries(path: Path = NO_ANSWER_QUERIES) -> list[NoAnswerQuery]:
+    """Read the no-answer set, rejecting an entry the report could not describe.
+
+    Strict for the same reason ``load_questions`` is: a duplicate id or a band nobody reports
+    would not fail, it would quietly drop a query out of the denominator and make the floor
+    look better than it is.
+    """
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"{path} does not hold a non-empty list of queries")
+    bands = {band for band, _label in NO_ANSWER_BANDS}
+    out: list[NoAnswerQuery] = []
+    seen: set[str] = set()
+    for entry in raw:
+        identifier = str(entry["id"])
+        if identifier in seen:
+            raise ValueError(f"{path}: duplicate query id {identifier}")
+        seen.add(identifier)
+        band = str(entry["band"])
+        if band not in bands:
+            raise ValueError(
+                f"{path}: query {identifier} is in band {band!r}, which no band in "
+                f"NO_ANSWER_BANDS reports; it would vanish from the denominator"
+            )
+        out.append(
+            NoAnswerQuery(
+                id=identifier,
+                query=str(entry["query"]),
+                band=band,
+                note=str(entry.get("note", "")).strip(),
+            )
+        )
+    return out
 
 
 def _model_path(explicit: Path | None) -> Path:
@@ -493,6 +644,7 @@ def _score(
     *,
     index: DocumentIndex,
     questions: Sequence[Question],
+    negatives: Sequence[NoAnswerQuery],
     gold: dict[str, frozenset[str]],
     injected: dict[str, str],
     limit: int,
@@ -504,6 +656,7 @@ def _score(
     rankings: dict[str, dict[str, list[str]]] = {name: {} for name in METHODS}
     retrieved = survived = unfiltered = 0
     agreed_top1 = agreed_top3 = 0
+    false_fires: list[str] = []
 
     for question in questions:
         legs = _legs(index, question.query, limit)
@@ -517,7 +670,13 @@ def _score(
         shipped_policy = lexical_first if looks_like_identifier(question.query) else fused
         rankings["hybrid"][question.id] = shipped_policy[:limit]
 
-        hits = retriever.search(question.query, limit=limit)
+        # search_outcome rather than search: it is the same ranking -- search returns this
+        # object's hits -- plus the one thing a table of averages cannot show, which is
+        # whether the relevance floor suppressed a question the corpus can answer.
+        outcome = retriever.search_outcome(question.query, limit=limit)
+        hits = outcome.hits
+        if outcome.missing_references:
+            false_fires.append(question.id)
         # Compared against the ranking the table reports, not against the local variable
         # it was built from: a tabulated row that had drifted from the shipped policy is
         # exactly what this number exists to catch.
@@ -540,6 +699,7 @@ def _score(
             if marker in (chunk.text if chunk else ""):
                 unfiltered += 1
 
+    floor = _score_floor(retriever, negatives, false_fires, len(questions), limit)
     spotlight = _spotlight(index, rankings, questions, corpus_dir)
     overall = {name: _metrics(questions, gold, rankings[name]) for name in METHODS}
     slices = {}
@@ -568,10 +728,48 @@ def _score(
         shipped_agreement_top1=agreed_top1 / len(questions),
         shipped_agreement_top3=agreed_top3 / len(questions),
         spotlight=spotlight,
+        floor=floor,
         questions=len(questions),
         documents=documents,
         chunks=chunks,
         corpus_dir=str(corpus_dir),
+    )
+
+
+def _score_floor(
+    retriever: Retriever,
+    negatives: Sequence[NoAnswerQuery],
+    false_fires: Sequence[str],
+    answerable: int,
+    limit: int,
+) -> FloorScores | None:
+    """What the relevance floor did to the no-answer set, band by band.
+
+    Run through ``Retriever.search_outcome`` -- the shipped entry point making its own index
+    calls -- and not through a local copy of the rule. A benchmark that re-implemented the
+    floor would measure the re-implementation, which is precisely how a floor ships with a
+    defect that its own numbers cannot see.
+    """
+    if not negatives:
+        return None
+    by_band: dict[str, tuple[int, int]] = {}
+    misses: list[tuple[str, str, str]] = []
+    for band, _label in NO_ANSWER_BANDS:
+        in_band = [n for n in negatives if n.band == band]
+        rejected = 0
+        for negative in in_band:
+            outcome = retriever.search_outcome(negative.query, limit=limit)
+            if outcome.missing_references:
+                rejected += 1
+            elif band == "absent_identifier":
+                misses.append((negative.id, negative.query, negative.note))
+        by_band[band] = (rejected, len(in_band))
+    return FloorScores(
+        false_fires=tuple(false_fires),
+        by_band=by_band,
+        accepted_misses=tuple(misses),
+        answerable=answerable,
+        unanswerable=len(negatives),
     )
 
 
@@ -746,6 +944,9 @@ def to_markdown(report: BenchmarkReport) -> str:
                 lines.append(f"- **{METHOD_LABELS[name]}**")
                 for entry in report.spotlight[name]:
                     lines.append(f"  - {entry}")
+    if report.floor is not None:
+        lines.append("")
+        lines.extend(_floor_table(report.floor))
     lines.append("")
     lines.append("### Findings")
     lines.append("")
@@ -785,6 +986,46 @@ def to_markdown(report: BenchmarkReport) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _floor_table(floor: FloorScores) -> list[str]:
+    """The relevance floor section: the false-fire count first, then the bands, then the misses.
+
+    False fires lead because they are the constraint. A rejection rate printed above them
+    would let a reader take the headline from the number that flatters the mechanism.
+    """
+    lines = [
+        "### Relevance floor",
+        "",
+        "`Retriever.search_outcome` over `no-answer-queries.yaml` (%d queries this corpus "
+        "cannot answer) and over the %d answerable questions above. The floor is a "
+        "reference-presence veto, not a score threshold: a cosine floor and a term-coverage "
+        "floor were both measured on this corpus and refuted."
+        % (floor.unanswerable, floor.answerable),
+        "",
+        "**False fires on the %d answerable questions: %d.**%s"
+        % (
+            floor.answerable,
+            len(floor.false_fires),
+            (" " + ", ".join(floor.false_fires)) if floor.false_fires else "",
+        ),
+        "",
+        "| Band | Queries | Rejected |",
+        "| --- | --- | --- |",
+    ]
+    for band, label in NO_ANSWER_BANDS:
+        rejected, total = floor.by_band.get(band, (0, 0))
+        lines.append(f"| {label} | {total} | {rejected} |")
+    lines.append(f"| **All** | {floor.unanswerable} | {floor.rejected} |")
+    if floor.accepted_misses:
+        lines.append("")
+        lines.append(
+            "Accepted misses -- queries naming a document that does not exist which the "
+            "floor did not reject, named rather than averaged away:"
+        )
+        for identifier, query, note in floor.accepted_misses:
+            lines.append(f"- **{identifier}** `{query}`" + (f" — {note}" if note else ""))
+    return lines
+
+
 def _table(title: str, scores: dict[str, MethodScores]) -> list[str]:
     count = next(iter(scores.values())).questions if scores else 0
     return [
@@ -820,6 +1061,23 @@ def to_text(report: BenchmarkReport) -> str:
         lines.append(
             f"{METHOD_LABELS[name]:<28}{s.top1:>7.3f}{s.top3:>7.3f}{s.mrr:>8.3f}{s.ndcg:>8.3f}"
         )
+    if report.floor is not None:
+        floor = report.floor
+        lines.append("")
+        lines.append(
+            "relevance floor: %d false fires on %d answerable questions; %d of %d "
+            "unanswerable queries rejected (%s)"
+            % (
+                len(floor.false_fires),
+                floor.answerable,
+                floor.rejected,
+                floor.unanswerable,
+                ", ".join(
+                    "%s %d/%d" % (band, *floor.by_band.get(band, (0, 0)))
+                    for band, _label in NO_ANSWER_BANDS
+                ),
+            )
+        )
     lines.append("")
     for finding in report.findings:
         lines.append(f"* {finding}")
@@ -831,6 +1089,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--corpus", type=Path, default=CORPUS)
     parser.add_argument("--questions", type=Path, default=QUESTIONS)
     parser.add_argument(
+        "--no-answer-queries",
+        type=Path,
+        default=NO_ANSWER_QUERIES,
+        help="Queries the corpus cannot answer, for the relevance floor section.",
+    )
+    parser.add_argument(
         "--model-path",
         type=Path,
         default=None,
@@ -840,7 +1104,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--markdown", action="store_true", help="Print a Markdown table.")
     args = parser.parse_args(argv)
     try:
-        report = run_benchmark(args.corpus, args.questions, model_path=args.model_path)
+        report = run_benchmark(
+            args.corpus,
+            args.questions,
+            no_answer_path=args.no_answer_queries,
+            model_path=args.model_path,
+        )
     except FileNotFoundError as exc:
         # The one failure a reader of this script will actually hit, and a traceback is a poor
         # way to say "the weights are not there". mcpify downloads nothing, so this is never

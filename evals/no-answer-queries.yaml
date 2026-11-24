@@ -1,0 +1,150 @@
+# Queries this corpus genuinely cannot answer, for calibrating the relevance floor.
+#
+# A floor is only as honest as the queries used to set it. These were written against
+# evals/corpus and each one's distinctive terms were grep-verified absent from every
+# document before it was admitted here; four candidates (pension, asbestos, scaffolding,
+# legionella) were DROPPED because the corpus turned out to mention them in passing and a
+# partially answerable query would have inflated the floor.
+#
+# `band` is what kind of miss it is, because the three fail differently:
+#
+# off_domain       nothing to do with a port. The easy case; a floor that cannot reject
+#                  these rejects nothing.
+# absent_topic     a reasonable question for THIS organisation whose answer is simply not
+#                  in the documents. The realistic case: vocabulary overlaps heavily
+#                  ("container", "berth", "policy"), so BM25 always returns something.
+# absent_identifier
+#                  a reference lookup for a document that does not exist. The dangerous
+#                  case, and the reason this file exists. `looks_like_identifier` is true,
+#                  so the shipped retriever takes the lexical-first path and puts a
+#                  confident-looking passage from a DIFFERENT document first -- which is
+#                  exactly the input that makes a model answer about SOP-1042 when it was
+#                  asked about SOP-1099.
+#
+# Everything in evals/corpus is fictional, and so is everything named here.
+
+- id: n01
+  query: how do I reset my email password
+  band: off_domain
+- id: n02
+  query: what is the recipe for chocolate cake
+  band: off_domain
+- id: n03
+  query: how do I configure a kubernetes ingress controller
+  band: off_domain
+- id: n04
+  query: what is the capital of Australia
+  band: off_domain
+- id: n05
+  query: how do I write a for loop in python
+  band: off_domain
+- id: n06
+  query: best practices for react state management
+  band: off_domain
+- id: n07
+  query: convert fifty miles to kilometres
+  band: off_domain
+- id: n08
+  query: what are the symptoms of influenza
+  band: off_domain
+
+- id: n09
+  query: what is the drug and alcohol testing policy
+  band: absent_topic
+- id: n10
+  query: how long is CCTV footage kept before it is deleted
+  band: absent_topic
+- id: n11
+  query: what is the ransomware incident response plan
+  band: absent_topic
+- id: n12
+  query: how are reefer container temperatures monitored overnight
+  band: absent_topic
+- id: n13
+  query: what is the process for bonded warehouse customs clearance
+  band: absent_topic
+- id: n14
+  query: where do cruise passengers disembark
+  band: absent_topic
+- id: n15
+  query: how do I book the dry dock for a repair
+  band: absent_topic
+- id: n16
+  query: is there a helicopter landing pad on the terminal
+  band: absent_topic
+- id: n17
+  query: what is the maternity leave entitlement
+  band: absent_topic
+- id: n18
+  query: how do I join the apprenticeship programme
+  band: absent_topic
+- id: n19
+  query: what are the rules for diving operations under the quay
+  band: absent_topic
+- id: n20
+  query: do we publish a modern slavery statement
+  band: absent_topic
+- id: n21
+  query: what is the whistleblowing hotline number
+  band: absent_topic
+- id: n22
+  query: how do I make a data subject access request
+  band: absent_topic
+- id: n23
+  query: is shore power available at the berths
+  band: absent_topic
+- id: n24
+  query: how do I claim for cargo damage on the insurance
+  band: absent_topic
+- id: n25
+  query: how often are the fire pumps tested
+  band: absent_topic
+- id: n26
+  query: what radio channel does the terminal operate on
+  band: absent_topic
+
+- id: n27
+  query: what does SOP-1099 require
+  band: absent_identifier
+- id: n28
+  query: summarise incident INC-2027-001
+  band: absent_identifier
+- id: n29
+  query: what happened on vessel call VC-2026-9999
+  band: absent_identifier
+- id: n30
+  query: show me maintenance log ML-2026-9999
+  band: absent_identifier
+- id: n31
+  query: what was ordered on PO-99999
+  band: absent_identifier
+- id: n32
+  query: what did the 2023 safety review conclude
+  band: absent_identifier
+- id: n33
+  query: what are the 2027 tariff rates
+  band: absent_identifier
+- id: n34
+  query: boundary readings for July 2024
+  band: absent_identifier
+  note: >-
+    An accepted miss, recorded rather than tuned away. "2024" really is in the corpus --
+    there is a 2024 safety review -- so the reference the query names is present and the
+    floor correctly declines to veto. Only the readings are absent, and no reference-presence
+    rule can know that. Chasing it costs a false fire on a question the corpus answers.
+- id: n35
+  query: mooring inspection MI-2026-9999 findings
+  band: absent_identifier
+- id: n36
+  query: ledger note LN-2026-9999
+  band: absent_identifier
+- id: n37
+  query: specification for equipment EQ-9999
+  band: absent_identifier
+- id: n38
+  query: what was in staff bulletin 99
+  band: absent_identifier
+  note: >-
+    An accepted miss. "99" is two digits, which is a count and not a reference on either
+    predicate ("bay 5", "19.99"), so the query names nothing for the floor to look up.
+    Lowering the digit threshold to catch it would make every small number a reference.

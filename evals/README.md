@@ -39,6 +39,44 @@ are not guaranteed to agree, because BM25 produces tied scores and the order amo
 LanceDB's to choose. `Retriever.search` is called as well, on every query, and the report says
 how often the real entry point put the same passage first.
 
+## Thirty-eight queries the corpus cannot answer
+
+A retrieval table says how well the right passage is found and nothing at all about what
+happens when there is no right passage. `search` could not say "nothing matches" until the
+relevance floor (Ruling 14), and a floor with no measured false-fire rate is a quality claim
+nobody can re-run — so `no-answer-queries.yaml` holds 38 queries this corpus genuinely cannot
+answer, and the report has a section for them.
+
+Each query's distinctive terms were grep-verified absent from every document before it was
+admitted. Four candidates (pension, asbestos, scaffolding, legionella) were **dropped**
+because the corpus mentions them in passing, and a partly answerable negative would have
+flattered the floor.
+
+| Band | Queries | What it is |
+| --- | --- | --- |
+| `off_domain` | 8 | nothing to do with a port. The easy case; a floor that cannot reject these rejects nothing. |
+| `absent_topic` | 18 | a reasonable question for this organisation whose answer is simply not in the documents. Vocabulary overlaps heavily, so BM25 always returns something. |
+| `absent_identifier` | 12 | a reference lookup for a document that does not exist. The dangerous case, and the reason the file exists. |
+
+The report leads with the number that is a constraint rather than the one that flatters the
+mechanism: **false fires on the 86 answerable questions, which must be zero**. A veto that
+fires on an answerable question tells a client the corpus holds nothing about something the
+corpus explains, and no rejection rate buys one of those back. Every `absent_identifier`
+query the floor does not reject is then printed by id, query and reason, because an averaged
+miss is a miss nobody re-examines.
+
+Both sets run through `Retriever.search_outcome` — the shipped entry point, making its own
+index calls — and not through a copy of the rule. A benchmark that re-implemented the floor
+would measure the re-implementation, which is how a floor ships with a defect its own numbers
+cannot see.
+
+**What the floor does not fix.** 26 of the 38 name no reference at all. On this corpus neither
+cosine similarity nor term coverage separates those from an answerable question — gold-passage
+cosines run 0.5926 to 0.8841 while unanswerable queries reach 0.8446, and a coverage floor at
+0.50 cuts 29 of the 86 real answers — so mcpify cannot tell that it has no answer to an
+ordinary prose question, and still returns ten passages about something else. The floor fixes
+the case that can be settled exactly and nothing more.
+
 ## How the corpus was built
 
 Two hundred and two fictional documents about the Lanternmoor Harbour Trust, a fictional port

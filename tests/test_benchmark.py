@@ -22,6 +22,7 @@ All corpus documents are fictional.
 """
 
 import math
+import shutil
 
 import pytest
 
@@ -29,9 +30,13 @@ from evals.run_retrieval import (
     CORPUS,
     K,
     METHODS,
+    NO_ANSWER_BANDS,
+    NO_ANSWER_QUERIES,
     QUESTIONS,
     BenchmarkReport,
+    FloorScores,
     MethodScores,
+    load_no_answer_queries,
     load_questions,
     run_benchmark,
     to_markdown,
@@ -348,3 +353,260 @@ def test_the_markdown_prints_the_spotlight(benchmark_markdown):
 
 def test_the_markdown_states_the_ruling_nine_verdict(benchmark_markdown):
     assert "Ruling 9, settled" in benchmark_markdown
+
+
+# ---- the relevance floor (Ruling 15) ----------------------------------------------------
+#
+# The floor is the one thing in this report that can make the product *worse* than no change
+# at all: a veto that fires on an answerable question tells a client the corpus holds nothing
+# about something the corpus explains. So the constraint tested first is the false-fire count,
+# and the rejection rate is tested second, in the band it addresses, because a pooled rate
+# over all three bands would read as a 26% success where the honest reading is "10 of the 12
+# it can do anything about".
+
+
+@pytest.fixture(scope="session")
+def no_answer_queries():
+    return load_no_answer_queries(NO_ANSWER_QUERIES)
+
+
+@pytest.fixture(scope="session")
+def floor(benchmark_report) -> FloorScores:
+    assert benchmark_report.floor is not None, "the run was given no no-answer query set"
+    return benchmark_report.floor
+
+
+def test_the_floor_fires_on_none_of_the_answerable_questions(floor):
+    """The hard constraint. A rejection rate does not buy a single one of these back."""
+    assert floor.false_fires == ()
+    assert floor.answerable == 86
+
+
+def test_the_floor_rejects_the_reference_lookups_it_exists_for(floor):
+    rejected, total = floor.by_band["absent_identifier"]
+    assert total == 12
+    assert rejected >= 10, (
+        "calibration measured 10 of 12 with zero false fires; fewer means the greedy "
+        "extraction or the two-stage presence check has regressed"
+    )
+
+
+def test_the_floor_rejects_nothing_in_the_prose_bands(floor):
+    """This records a known limit, and it is not a requirement that it stay true.
+
+    26 of the 38 unanswerable queries name no reference at all. Neither cosine nor term
+    coverage separates those from an answerable question on this corpus, so mcpify cannot
+    tell that it has no answer to an ordinary prose question. If one of these numbers ever
+    becomes non-zero, something has started making a claim about prose and the ledger needs
+    to say what it is.
+    """
+    assert floor.by_band["off_domain"] == (0, 8)
+    assert floor.by_band["absent_topic"] == (0, 18)
+
+
+def test_the_report_says_out_loud_what_the_floor_does_not_fix(benchmark_report):
+    assert any("NOT FIXED" in finding for finding in benchmark_report.findings)
+
+
+def test_every_accepted_miss_is_named_and_explained(floor, no_answer_queries):
+    """An averaged-away miss is a miss nobody re-examines.
+
+    Each one has to be an ``absent_identifier`` query -- the other bands are not misses, they
+    are outside the mechanism -- and each has to carry the note saying why chasing it costs
+    more than it saves.
+    """
+    assert floor.accepted_misses, "with 10 of 12 rejected there are two misses to name"
+    in_band = {q.id for q in no_answer_queries if q.band == "absent_identifier"}
+    for identifier, query, note in floor.accepted_misses:
+        assert identifier in in_band
+        assert query
+        assert note, f"{identifier} is an accepted miss with no explanation"
+
+
+def test_the_markdown_reports_the_floor_before_the_findings(benchmark_markdown):
+    assert "### Relevance floor" in benchmark_markdown
+    assert "False fires on the 86 answerable questions: 0." in benchmark_markdown
+    assert benchmark_markdown.index("### Relevance floor") < benchmark_markdown.index(
+        "### Findings"
+    )
+
+
+def test_the_markdown_names_each_accepted_miss(benchmark_markdown, floor):
+    for identifier, query, _note in floor.accepted_misses:
+        assert identifier in benchmark_markdown
+        assert query in benchmark_markdown
+
+
+def test_the_markdown_tabulates_every_band(benchmark_markdown):
+    for _band, label in NO_ANSWER_BANDS:
+        assert f"| {label} |" in benchmark_markdown
+
+
+# ---- the no-answer set itself ------------------------------------------------------------
+
+
+def test_the_no_answer_set_is_thirty_eight_queries_in_three_bands(no_answer_queries):
+    assert len(no_answer_queries) == 38
+    bands = {q.band for q in no_answer_queries}
+    assert bands == {band for band, _label in NO_ANSWER_BANDS}
+
+
+def test_no_answer_queries_have_unique_ids_and_a_query_each(no_answer_queries):
+    assert len({q.id for q in no_answer_queries}) == len(no_answer_queries)
+    assert all(q.query.strip() for q in no_answer_queries)
+
+
+def test_a_duplicate_no_answer_id_is_rejected(tmp_path):
+    path = tmp_path / "dupes.yaml"
+    path.write_text(
+        "- {id: n01, query: one, band: off_domain}\n"
+        "- {id: n01, query: two, band: off_domain}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="duplicate query id n01"):
+        load_no_answer_queries(path)
+
+
+def test_a_no_answer_query_in_an_unreported_band_is_rejected(tmp_path):
+    """A band the report does not tabulate would silently leave the denominator."""
+    path = tmp_path / "band.yaml"
+    path.write_text("- {id: n01, query: one, band: somewhere_else}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="somewhere_else"):
+        load_no_answer_queries(path)
+
+
+def test_an_empty_no_answer_set_is_rejected(tmp_path):
+    path = tmp_path / "empty.yaml"
+    path.write_text("[]\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="non-empty list"):
+        load_no_answer_queries(path)
+
+
+def _small_corpus(tmp_path):
+    """A corpus of twenty real documents: ``safety/`` and the ``notices/`` the report needs.
+
+    Twenty documents say as much as two hundred about whether a counter counts, at a
+    twentieth of the ingest. ``notices/`` is not optional padding -- the injection
+    measurement resolves every planted marker against the corpus and raises if one is
+    missing, which is the check that stops that measurement going quietly vacuous.
+    """
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    for name in ("safety", "notices"):
+        shutil.copytree(CORPUS / name, corpus / name)
+    return corpus
+
+
+def test_the_false_fire_measurement_can_actually_see_one(tmp_path, model_dir):
+    """A zero has to be a real zero, so the measurement has to be shown detecting a one.
+
+    ``false_fires == ()`` on the real run means nothing unless the counter can fire at all.
+    Here the answer key asks about SOP-9999, which this corpus does not hold, so the floor
+    vetoes a question the key calls answerable -- which is exactly the shape of a false fire,
+    and is what the counter has to catch.
+    """
+    key = tmp_path / "questions.yaml"
+    key.write_text(
+        """
+- id: q001
+  query: what does SOP-9999 require for atmospheric testing
+  tags: [identifier]
+  relevant:
+    - doc: safety/sop-1042-confined-space-entry.md
+      section: Atmospheric testing
+  note: names a procedure the corpus does not hold
+""",
+        encoding="utf-8",
+    )
+    report = run_benchmark(
+        _small_corpus(tmp_path),
+        key,
+        no_answer_path=NO_ANSWER_QUERIES,
+        model_path=model_dir,
+    )
+    assert report.floor is not None
+    assert report.floor.false_fires == ("q001",)
+    assert any("SUPPRESSING REAL ANSWERS" in finding for finding in report.findings)
+
+
+def test_a_run_given_no_no_answer_set_reports_no_floor(tmp_path, model_dir):
+    """The section is optional, and its absence must not be an empty table reading as zero."""
+    key = tmp_path / "questions.yaml"
+    key.write_text(
+        """
+- id: q001
+  query: what does SOP-1042 require for atmospheric testing
+  tags: [identifier]
+  relevant:
+    - doc: safety/sop-1042-confined-space-entry.md
+      section: Atmospheric testing
+  note: a reference the corpus really holds, so the floor cannot fire on it
+""",
+        encoding="utf-8",
+    )
+    report = run_benchmark(
+        _small_corpus(tmp_path), key, no_answer_path=None, model_path=model_dir
+    )
+    assert report.floor is None
+    assert "Relevance floor" not in to_markdown(report)
+
+
+# ---- a false fire has to be shouted about, not averaged ---------------------------------
+
+
+def _report_with(floor_scores: FloorScores) -> BenchmarkReport:
+    """A report whose only interesting part is its floor, for the finding text.
+
+    The real run has zero false fires, which is the point of it, so the alarming branch can
+    only be reached by constructing one. A floor that suppressed real answers and reported it
+    as a bland statistic would be the worst outcome available here.
+    """
+    flat = MethodScores(1, 0.5, 0.5, 0.5, 0.5)
+    return BenchmarkReport(
+        bm25_top1=0.5,
+        vector_top1=0.5,
+        hybrid_top1=0.5,
+        hybrid_top3=0.5,
+        identifier_top1={},
+        injection_survival_rate=0.0,
+        overall={name: flat for name in METHODS},
+        identifier_mrr={"lexical_first": 0.5, "fused": 0.4},
+        shipped_agreement_top1=1.0,
+        shipped_agreement_top3=1.0,
+        floor=floor_scores,
+    )
+
+
+def test_a_false_fire_is_reported_as_a_failure_not_as_a_rate():
+    findings = _report_with(
+        FloorScores(
+            false_fires=("q028",),
+            by_band={"absent_identifier": (11, 12)},
+            answerable=86,
+            unanswerable=38,
+        )
+    ).findings
+    alarm = [f for f in findings if "SUPPRESSING REAL ANSWERS" in f]
+    assert alarm, findings
+    assert "q028" in alarm[0]
+
+
+def test_a_clean_floor_is_reported_with_both_numbers():
+    findings = _report_with(
+        FloorScores(
+            false_fires=(),
+            by_band={"absent_identifier": (10, 12), "absent_topic": (0, 18)},
+            answerable=86,
+            unanswerable=38,
+        )
+    ).findings
+    clean = [f for f in findings if "fired on none of the 86" in f]
+    assert clean, findings
+    assert "10 of the 12" in clean[0]
+
+
+def test_floor_rejections_total_across_the_bands():
+    floor_scores = FloorScores(
+        by_band={"off_domain": (0, 8), "absent_topic": (1, 18), "absent_identifier": (10, 12)}
+    )
+    assert floor_scores.rejected == 11
