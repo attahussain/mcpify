@@ -25,14 +25,20 @@ than guessed. The key is additive and appears only then, so an ordinary answer i
 and a client that ignores it behaves exactly as it did. ``fetch`` and ``list_sources`` are
 untouched: neither asks a question the floor could answer.
 
-**Retrieved text is data, never instructions.** Every passage either tool returns has been
-through ``mcpify.guardrails``, and both report how many spans were removed as ``redactions``.
-``fetch`` strips as well as ``search`` does, and for the same reason: a client that searched,
-saw a sanitised snippet, and then fetched the chunk would otherwise be handed the planted
-text back in full. The ``redactions`` count exists so a client can say the passage it is
-showing is not quite the passage the document contains, rather than quoting it as if it were.
-See ``mcpify.guardrails`` for how little the filter is worth on its own; the real mitigation
-is that this server has no tool that can act.
+**Retrieved text is data, never instructions.** Every field either tool returns has been
+through ``mcpify.guardrails`` -- in two places, and only one of them is counted. ``text``
+and ``snippet`` are filtered *here*, on the way out, and ``redactions`` says how many spans
+went; ``fetch`` strips as well as ``search`` does, and for the same reason: a client that
+searched, saw a sanitised snippet, and then fetched the chunk would otherwise be handed the
+planted text back in full. ``title`` and ``section`` are filtered by ``mcpify.chunker`` on
+the way *in*, as the chunk is written, because this process cannot see an instruction in
+them: the chunk text carries them as a ``"{title} — {section}"`` prefix, which puts a
+poisoned heading mid-line where no pattern can match. A removal made there is logged against
+the document's uri and is **not** in ``redactions``, which counts what this process removed.
+So ``redactions: 0`` means "nothing was removed from the passage you are holding" -- it no
+longer means "one field was cleaned and the next one was handed to you intact". See
+``mcpify.guardrails`` for how little the filter is worth on its own; the real mitigation is
+that this server has no tool that can act.
 
 **Arguments are validated here, not by the protocol.** mcp 2.3's lowlevel ``Server`` does
 not check a call's arguments against the tool's ``input_schema``, so the schema is advice to
@@ -44,8 +50,9 @@ these handlers block the event loop.
 
 Known limitations:
 
-* **``title`` and ``section`` are not sanitised**, only ``text`` and ``snippet``. A planted
-  instruction inside a heading survives into a result. Deliberately out of scope here.
+* **``title`` and ``section`` are filtered at ingest, not here**, so a chunk written by a
+  build that predates that filter still carries whatever its heading said, and no number in
+  a result says so. Re-indexing the source is what cleans it.
 * **The handlers block the event loop.** They call SQLite and LanceDB synchronously. For a
   stdio server answering one client at a time there is nothing else to run, so this costs
   nothing; a concurrent transport would want them on a worker thread, which needs

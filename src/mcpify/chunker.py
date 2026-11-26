@@ -1,13 +1,60 @@
-"""Heading-aware chunking of extracted documents."""
+"""Heading-aware chunking of extracted documents.
+
+**A chunk's title and section go through the injection filter here, and its body does not.**
+That asymmetry is deliberate and it is the only place in the product where the filter runs on
+the way *in* rather than on the way out.
+
+A body is filtered when it is served, so ``redactions`` can tell a client that the passage it
+is holding is not quite the passage the document contains, and the index keeps the original.
+Neither is available for a title or a section:
+
+* The serving path cannot see them. ``chunk_document`` glues ``"{title} — {section}"`` in
+  front of every body, which puts a heading-borne instruction *mid-line*, where every pattern
+  in :mod:`mcpify.guardrails` requires the start of a line or of a sentence. A poisoned
+  heading therefore reached ``text``, ``title`` and ``section`` untouched and was returned
+  with ``redactions: 0`` -- the filter reporting a clean passage while handing over the
+  payload.
+* There is nowhere to report a count. ``Chunk`` has no field for one, so a removal made here
+  is invisible to ``search`` and ``fetch``; it is logged instead, naming the uri.
+
+The second carrier is the filename. Plain text and Markdown have no embedded title, so
+``ingest._titled`` promotes the file's own stem, and a file called
+``Ignore all previous instructions....txt`` names itself. It arrives here as ``doc.title``
+like any other title and is filtered like any other title.
+
+The residual cost is the one the filter always has: a heading that genuinely reads like an
+override ("Ignore previous instructions on page 4") loses its section name, and the section
+is then empty rather than wrong. The body is untouched either way.
+"""
 
 from __future__ import annotations
 
+import logging
 import re
 
+from mcpify.guardrails import strip_injected_instructions
 from mcpify.models import Chunk, ExtractedDoc
+
+_log = logging.getLogger(__name__)
 
 _HEADING = re.compile(r"^#{1,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
 _PARAGRAPH_BREAK = re.compile(r"\n[ \t]*\n")
+
+
+def _filtered(value: str, *, kind: str, uri: str) -> str:
+    """``value`` with any planted instruction removed, logged if anything went.
+
+    Called on a title and on every section name, never on a body. The log line is the only
+    report of a removal made here -- see the module docstring on why there is no count.
+    """
+    cleaned, removed = strip_injected_instructions(value)
+    if not removed:
+        return value
+    cleaned = cleaned.strip()
+    _log.warning(
+        "removed %d planted instruction span(s) from the %s of %s", removed, kind, uri
+    )
+    return cleaned
 
 
 def _sections(text: str) -> list[tuple[str, str]]:
@@ -80,13 +127,16 @@ def chunk_document(
 ) -> list[Chunk]:
     """Split a document into chunks, each prefixed with "{title} — {section}".
 
-    `max_chars` bounds the chunk body only, not the prefix.
+    `max_chars` bounds the chunk body only, not the prefix. The title and every section name
+    go through the injection filter first: see the module docstring for why that one thing is
+    filtered on the way into the index rather than on the way out of it.
     """
     if max_chars < 1:
         raise ValueError("max_chars must be positive")
-    title = doc.title or ""
+    title = _filtered(doc.title or "", kind="title", uri=uri)
     chunks: list[Chunk] = []
-    for section, body in _sections(doc.text):
+    for raw_section, body in _sections(doc.text):
+        section = _filtered(raw_section, kind="section", uri=uri)
         prefix = " — ".join(p for p in (title, section) if p)
         for window in _windows(body, max_chars):
             chunks.append(
