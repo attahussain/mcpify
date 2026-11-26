@@ -25,6 +25,11 @@ like any other title and is filtered like any other title.
 The residual cost is the one the filter always has: a heading that genuinely reads like an
 override ("Ignore previous instructions on page 4") loses its section name, and the section
 is then empty rather than wrong. The body is untouched either way.
+
+**Changing anything in this module is only half a change.** A refresh skips a document whose
+file has not changed, so a new chunk boundary, a newly recognised heading or a newly filtered
+title reaches nothing that is already in the index until ``mcpify.ingest.PIPELINE_VERSION``
+is bumped. Bump it in the same commit as the behaviour, or the fix ships inert.
 """
 
 from __future__ import annotations

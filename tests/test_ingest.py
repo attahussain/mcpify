@@ -978,3 +978,61 @@ def test_document_id_differs_per_source():
     # Mutation this catches: hashing the uri alone. Two sources over the same folder would
     # share a doc_id, and re-indexing one would delete the other's chunks.
     assert document_id("s1", "file:///a.md") != document_id("s2", "file:///a.md")
+
+
+# ---- ruling 19: the dedupe key carries the pipeline's version ----------------------------
+#
+# ``content_hash`` hashes the file's bytes and nothing else, so an unchanged document is
+# skipped however much the chunker, the extractor or the injection filter has changed since
+# it was indexed. The first refresh after an upgrade reported "indexed 0 documents" and left
+# every defect the upgrade fixed live in the index -- a silent no-op upgrade. The version is
+# part of what the dedupe compares, so a bump re-chunks everything once.
+
+
+def _hash_of(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _marking_chunker(real):
+    """The real chunker with a marker on every chunk, standing in for an older pipeline."""
+
+    def chunk(doc, **kwargs):
+        return [
+            c.model_copy(update={"text": f"{c.text} OLD-PIPELINE"}) for c in real(doc, **kwargs)
+        ]
+
+    return chunk
+
+
+def test_a_second_run_at_the_same_pipeline_version_writes_nothing(ingestor, folder_source):
+    # The control for the two tests below: without this, "re-indexed" could mean the dedupe
+    # has stopped working altogether rather than noticing the version.
+    ingestor.run(folder_source.id)
+    assert ingestor.run(folder_source.id).documents == 0
+
+
+def test_a_new_pipeline_version_re_chunks_a_document_nobody_has_edited(
+    ingestor, index, folder_source, folder, monkeypatch
+):
+    monkeypatch.setattr(ingest_module, "PIPELINE_VERSION", "test-old")
+    monkeypatch.setattr(
+        ingest_module, "chunk_document", _marking_chunker(ingest_module.chunk_document)
+    )
+    assert ingestor.run(folder_source.id).documents == 3
+    assert "OLD-PIPELINE" in text_of(index, folder_source.id, folder, "a_heat.md")
+
+    # Nothing in the folder changes. Only the pipeline does.
+    monkeypatch.undo()
+    assert ingestor.run(folder_source.id).documents == 3
+    assert "OLD-PIPELINE" not in text_of(index, folder_source.id, folder, "a_heat.md")
+
+
+def test_a_document_recorded_before_versioning_is_re_indexed_once(
+    ingestor, registry, folder_source, folder
+):
+    # The rows a build before Ruling 19 wrote: a correct content hash and no version.
+    for path in folder.iterdir():
+        registry.record_indexed(folder_source.id, path.resolve().as_uri(), _hash_of(path))
+    assert ingestor.run(folder_source.id).documents == 3
+    # ... and the hashes really were right, so it is the version that caused the re-index.
+    assert ingestor.run(folder_source.id).documents == 0

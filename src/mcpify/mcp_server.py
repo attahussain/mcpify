@@ -51,8 +51,12 @@ these handlers block the event loop.
 Known limitations:
 
 * **``title`` and ``section`` are filtered at ingest, not here**, so a chunk written by a
-  build that predates that filter still carries whatever its heading said, and no number in
-  a result says so. Re-indexing the source is what cleans it.
+  build that predates that filter still carries whatever its heading said until it is
+  written again, and no number in a result says so. What writes it again is the first
+  refresh after a ``mcpify.ingest.PIPELINE_VERSION`` bump, which re-indexes every document
+  whether or not its file has changed. An ordinary refresh does not: it skips a document
+  whose content hash and pipeline version both match, which is every document nobody has
+  edited.
 * **The handlers block the event loop.** They call SQLite and LanceDB synchronously. For a
   stdio server answering one client at a time there is nothing else to run, so this costs
   nothing; a concurrent transport would want them on a worker thread, which needs

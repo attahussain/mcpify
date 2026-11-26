@@ -20,6 +20,18 @@ hash, is indexed" is written only after the chunks are in the index. The other o
 one unrecoverable failure available here: record the hash, crash before writing the chunks,
 and every later refresh skips a document that is not in the index and never will be.
 
+**What "already indexed" means, and why the first refresh after an upgrade is a big one.**
+The row records the content hash *and* :data:`PIPELINE_VERSION`, and a document is skipped
+only when both match. A hash on its own answers the wrong question: it says the file has not
+changed, where what a refresh needs to know is whether the index holds this document as the
+current code would write it. Before the version was in the key, an upgrade that fixed the
+chunker was a **silent no-op** on every document nobody had edited -- ``mcpify refresh``
+printed "indexed 0 documents" and the old chunks, with the old boundaries and the old
+unfiltered headings, stayed in the index and stayed searchable. So: **the first refresh after
+a version bump re-indexes every document of every source, once, by design.** That run is the
+step that applies the fixes, it costs what a first ingest of that corpus costs, and every
+refresh after it is incremental again.
+
 A document whose extraction fails is counted in ``skipped`` and the walk continues --
 ``ExtractionError`` is the *only* exception treated that way. A connector that cannot read
 the source, a chunker bug, an index that cannot be written: all propagate, after the source
@@ -82,6 +94,26 @@ _LOCK_NAME = "ingest.lock"
 #: ordinary refreshes overlapping, short enough that nobody is left watching a dead terminal:
 #: the lock exists to prevent a corrupt index, not to queue work.
 _LOCK_TIMEOUT = 300.0
+
+#: Which revision of *this pipeline* wrote a document's chunks: extraction, chunking and the
+#: title/section filter, taken together as one thing a refresh can compare against.
+#:
+#: **Bump this by hand whenever a change would make the same bytes produce different chunks.**
+#: Deliberately a constant somebody edits, and deliberately not derived from the source files
+#: -- a hash of ``chunker.py`` would re-chunk every corpus on a comment edit, which is the
+#: cost without the benefit.
+#:
+#: Why it exists: ``content_hash`` hashes the file and nothing else, so an unchanged document
+#: was skipped however much the pipeline had changed since it was indexed. The first refresh
+#: after an upgrade printed "indexed 0 documents" and left every defect the upgrade fixed
+#: live in the index -- new chunk boundaries, a bounded chunk text, a filtered heading, a
+#: recognised setext heading: none of it reached a document nobody had edited. Including this
+#: in the dedupe key makes the first refresh after a bump re-index every document once, which
+#: is the step that applies them.
+#:
+#: ``"1"`` is every build before the key had a version in it; such a row holds ``""`` and
+#: matches nothing, so it is re-indexed too.
+PIPELINE_VERSION = "2"
 
 
 class ConcurrentIngestError(RuntimeError):
@@ -289,9 +321,15 @@ class Ingestor:
         """Index one document and return how many chunks it wrote.
 
         ``None`` means nothing was written: either the document is already indexed at this
-        content, or it could not be extracted and has been appended to ``skipped``.
+        content *by this pipeline*, or it could not be extracted and has been appended to
+        ``skipped``.
+
+        Both halves of that pair matter. The content hash asks whether the file has changed;
+        ``PIPELINE_VERSION`` asks whether the index holds what the current code would write.
+        Comparing the hash alone made an upgrade a no-op on every document nobody had edited.
         """
-        if self._registry.indexed_hash(source_id, raw.uri) == raw.content_hash:
+        current = (raw.content_hash, PIPELINE_VERSION)
+        if self._registry.indexed_revision(source_id, raw.uri) == current:
             return None
         try:
             extracted = extract(raw)
@@ -309,7 +347,7 @@ class Ingestor:
         # The two orderings the module docstring explains. Neither is an accident.
         self._index.delete_document(doc_id)
         self._index.upsert_chunks(new)
-        self._registry.record_indexed(source_id, raw.uri, raw.content_hash)
+        self._registry.record_indexed(source_id, raw.uri, raw.content_hash, PIPELINE_VERSION)
         return len(new)
 
 

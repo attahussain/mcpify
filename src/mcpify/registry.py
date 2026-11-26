@@ -4,9 +4,10 @@ Two tables. ``sources`` holds one row per configured source, keyed on a generate
 string; ``config`` is whatever the source's connector needs, stored as JSON because its shape
 is the connector's business and not the registry's. ``documents`` holds one row per document
 the ingest pipeline has indexed, keyed on ``(source_id, uri)``, recording the content hash of
-the revision that was indexed -- which is what lets a refresh skip a document that has not
-changed. The hash lives here because a chunk record's fields are fixed and do not include
-one, and because this is the only store mcpify writes to.
+the revision that was indexed *and the version of the pipeline that indexed it* -- which is
+what lets a refresh skip a document that has not changed and re-chunk one whose chunks an
+older pipeline wrote. Both live here because a chunk record's fields are fixed and include
+neither, and because this is the only store mcpify writes to.
 
 This is the only thing in the product that is written rather than read: a source itself is
 never modified. The state here is mcpify's own.
@@ -14,8 +15,11 @@ never modified. The state here is mcpify's own.
 Design notes that matter to callers:
 
 * The schema is created with ``IF NOT EXISTS`` on every open, so opening an existing registry
-  is a no-op -- no migration step, no duplicated rows, no failure. A registry file written
-  before ``documents`` existed gains the table on the next open and keeps its rows.
+  adds whatever is missing and keeps every row: a file written before ``documents`` existed
+  gains the table, and one written before ``pipeline_version`` existed gains the column
+  (``_add_missing_columns`` -- ``IF NOT EXISTS`` cannot add a column to a table that is
+  already there). That is the whole of the migration story, and it is additive: nothing is
+  dropped, renamed or rewritten, so an older build can still open a newer file.
 * Each call opens its own short-lived connection. That costs a file open per call, which is
   nothing against a table of this size, and buys two things worth more: a ``Registry`` can be
   shared across threads without the thread affinity a long-lived ``sqlite3`` connection
@@ -90,16 +94,30 @@ _SCHEMA = (
     # One row per indexed document. The primary key is the pair, so re-indexing a document
     # replaces its row rather than adding one, and ``uri`` is the source's own identifier for
     # the document -- the same string that ends up on every one of its chunks.
+    #
+    # ``pipeline_version`` is the other half of the key a refresh compares against. A content
+    # hash alone says the *file* has not changed, which is not the question: the question is
+    # whether this document is in the index as the current pipeline would write it. See
+    # ``mcpify.ingest.PIPELINE_VERSION``. It defaults to the empty string so that a row
+    # written before the column existed reads as "some earlier pipeline" and is re-indexed.
     """
     CREATE TABLE IF NOT EXISTS documents (
-        source_id    TEXT NOT NULL,
-        uri          TEXT NOT NULL,
-        content_hash TEXT NOT NULL,
-        indexed_at   TEXT NOT NULL,
+        source_id        TEXT NOT NULL,
+        uri              TEXT NOT NULL,
+        content_hash     TEXT NOT NULL,
+        indexed_at       TEXT NOT NULL,
+        pipeline_version TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (source_id, uri)
     )
     """,
 )
+
+#: Columns added to ``documents`` after it shipped, as ``(name, definition)``. ``CREATE TABLE
+#: IF NOT EXISTS`` cannot add a column to a table that already exists, and an existing
+#: registry is the normal case -- it is the one this exists for. Each is added with its
+#: default, so the rows an earlier build wrote keep their content hashes and gain a version
+#: that no current pipeline matches.
+_DOCUMENT_COLUMNS_ADDED = (("pipeline_version", "TEXT NOT NULL DEFAULT ''"),)
 
 
 class Registry:
@@ -111,6 +129,7 @@ class Registry:
         with self._connect() as conn:
             for statement in _SCHEMA:
                 conn.execute(statement)
+            _add_missing_columns(conn)
 
     @classmethod
     def from_settings(cls, settings: Settings) -> Registry:
@@ -203,8 +222,10 @@ class Registry:
         """Record that a source has just been refreshed, as of now, in UTC."""
         self._update("last_refresh_at = ?", (datetime.now(UTC).isoformat(),), source_id)
 
-    def record_indexed(self, source_id: str, uri: str, content_hash: str) -> None:
-        """Record that one document, at this content hash, is now in the index.
+    def record_indexed(
+        self, source_id: str, uri: str, content_hash: str, pipeline_version: str = ""
+    ) -> None:
+        """Record that one document, at this content hash and pipeline, is now in the index.
 
         Called *after* the document's chunks have been written, never before: a row written
         first and a crash second would mark a document indexed that is not in the index, and
@@ -214,14 +235,26 @@ class Registry:
         Re-recording the same document replaces its hash, so a document that has been edited
         several times holds one row, not a history. Nothing checks that ``source_id`` names a
         live source: the only caller has just read it, and ``remove`` clears these rows.
+
+        ``pipeline_version`` defaults to the empty string -- "no pipeline in particular" --
+        so a caller that does not care about the upgrade path (a test, a future tool) is not
+        made to invent one. The ingest pipeline always passes its own.
         """
         with self._connect() as conn:
             conn.execute(
-                "INSERT INTO documents (source_id, uri, content_hash, indexed_at)"
-                " VALUES (?, ?, ?, ?)"
+                "INSERT INTO documents"
+                " (source_id, uri, content_hash, indexed_at, pipeline_version)"
+                " VALUES (?, ?, ?, ?, ?)"
                 " ON CONFLICT(source_id, uri) DO UPDATE SET"
-                " content_hash = excluded.content_hash, indexed_at = excluded.indexed_at",
-                (source_id, uri, content_hash, datetime.now(UTC).isoformat()),
+                " content_hash = excluded.content_hash, indexed_at = excluded.indexed_at,"
+                " pipeline_version = excluded.pipeline_version",
+                (
+                    source_id,
+                    uri,
+                    content_hash,
+                    datetime.now(UTC).isoformat(),
+                    pipeline_version,
+                ),
             )
 
     # ---- reads ----
@@ -239,18 +272,33 @@ class Registry:
             rows = conn.execute("SELECT * FROM sources ORDER BY name, id").fetchall()
         return [_to_source(row) for row in rows]
 
-    def indexed_hash(self, source_id: str, uri: str) -> str | None:
-        """The content hash this document was last indexed at, or ``None`` if it never was.
+    def indexed_revision(self, source_id: str, uri: str) -> tuple[str, str] | None:
+        """``(content_hash, pipeline_version)`` this document was last indexed at.
 
-        ``None`` is the answer a refresh acts on: an unrecorded document is indexed, and so is
-        one whose stored hash differs from what the connector just read.
+        ``None`` if it never was, which is one of the two answers a refresh acts on: an
+        unrecorded document is indexed, and so is one whose pair differs from the pair the
+        current run would write. The version is in the pair because the hash answers the
+        wrong question on its own -- it says the file has not changed, when what a refresh
+        needs to know is whether the index holds this document as the pipeline would write
+        it *now*. See ``mcpify.ingest.PIPELINE_VERSION``.
         """
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT content_hash FROM documents WHERE source_id = ? AND uri = ?",
+                "SELECT content_hash, pipeline_version FROM documents"
+                " WHERE source_id = ? AND uri = ?",
                 (source_id, uri),
             ).fetchone()
-        return row["content_hash"] if row is not None else None
+        return (row["content_hash"], row["pipeline_version"]) if row is not None else None
+
+    def indexed_hash(self, source_id: str, uri: str) -> str | None:
+        """The content hash this document was last indexed at, or ``None`` if it never was.
+
+        The content half of :meth:`indexed_revision`, which is what a caller asking "is this
+        the revision of the file we indexed?" wants. A refresh asks the other question and
+        calls that method instead.
+        """
+        revision = self.indexed_revision(source_id, uri)
+        return revision[0] if revision is not None else None
 
     def document_count(self, source_id: str) -> int:
         """How many of a source's documents are recorded as indexed."""
@@ -289,6 +337,24 @@ class Registry:
                 yield conn
         finally:
             conn.close()
+
+
+def _add_missing_columns(conn: sqlite3.Connection) -> None:
+    """Add any ``documents`` column this build expects and the open file does not have.
+
+    The only migration step in the product, and it exists because the alternative is worse:
+    without it a registry written by an earlier build keeps a ``documents`` table with no
+    ``pipeline_version``, every read of that column raises, and the fix for that would be to
+    drop the table -- throwing away the record of what is indexed, which makes the next
+    refresh re-index a whole corpus for a column rename. Adding the column keeps the rows.
+
+    ``PRAGMA table_info`` rather than catching the error, so this says what it is doing, and
+    only for a table the schema above has just guaranteed exists.
+    """
+    present = {row["name"] for row in conn.execute("PRAGMA table_info(documents)")}
+    for name, definition in _DOCUMENT_COLUMNS_ADDED:
+        if name not in present:
+            conn.execute(f"ALTER TABLE documents ADD COLUMN {name} {definition}")
 
 
 def _to_row(source: Source) -> tuple[Any, ...]:

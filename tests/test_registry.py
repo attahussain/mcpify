@@ -301,6 +301,66 @@ def test_recorded_documents_survive_reopening_the_registry(db_path):
     assert Registry(db_path).indexed_hash(s.id, "file:///a.md") == "h"
 
 
+# ---- ruling 19: the pipeline version stored beside the content hash --------------------
+#
+# A content hash says the file has not changed. It does not say the index holds the document
+# as the current pipeline would write it, which is the question a refresh has to answer: the
+# first refresh after an upgrade used to report "indexed 0 documents" and leave every defect
+# the upgrade fixed live in the index. See ``mcpify.ingest.PIPELINE_VERSION``.
+
+
+def test_a_recorded_document_round_trips_its_pipeline_version(registry, source):
+    registry.record_indexed(source.id, "file:///a.md", "abc123", "7")
+    assert registry.indexed_revision(source.id, "file:///a.md") == ("abc123", "7")
+
+
+def test_the_revision_of_a_document_that_was_never_indexed_is_none(registry, source):
+    assert registry.indexed_revision(source.id, "file:///a.md") is None
+
+
+def test_a_document_recorded_without_a_version_reads_as_no_pipeline_in_particular(
+    registry, source
+):
+    # The default is what a caller that does not care about the upgrade path gets, and what
+    # a row written before the column existed reads as. It must match no real version.
+    registry.record_indexed(source.id, "file:///a.md", "abc123")
+    assert registry.indexed_revision(source.id, "file:///a.md") == ("abc123", "")
+
+
+def test_re_recording_a_document_replaces_its_pipeline_version(registry, source):
+    # Mutation this catches: leaving pipeline_version out of the ON CONFLICT update, which
+    # pins every re-indexed document at the version it was first written by -- so the bump
+    # re-chunks the corpus once and then every later bump is a no-op again.
+    registry.record_indexed(source.id, "file:///a.md", "h", "1")
+    registry.record_indexed(source.id, "file:///a.md", "h", "2")
+    assert registry.indexed_revision(source.id, "file:///a.md") == ("h", "2")
+
+
+def test_opening_a_registry_whose_documents_table_predates_the_version_column(tmp_path):
+    """The migration that matters, because an existing registry is the normal case.
+
+    The rows must survive: dropping the table instead would throw away the record of what is
+    indexed and make the next refresh re-index a whole corpus to recover a column it could
+    have added. The recovered version is the empty string, so each of those documents is
+    re-indexed exactly once by the first refresh after the upgrade.
+    """
+    db_path = tmp_path / "old.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE documents (source_id TEXT NOT NULL, uri TEXT NOT NULL,"
+            " content_hash TEXT NOT NULL, indexed_at TEXT NOT NULL,"
+            " PRIMARY KEY (source_id, uri))"
+        )
+        conn.execute(
+            "INSERT INTO documents VALUES ('s1', 'file:///a.md', 'kept', '2026-01-01T00:00:00')"
+        )
+    reopened = Registry(db_path)
+    assert reopened.indexed_revision("s1", "file:///a.md") == ("kept", "")
+    # And the migrated table is writable, not just readable.
+    reopened.record_indexed("s1", "file:///a.md", "kept", "2")
+    assert reopened.indexed_revision("s1", "file:///a.md") == ("kept", "2")
+
+
 def test_opening_a_registry_written_before_the_documents_table_existed(tmp_path):
     """A registry file created by an earlier build has no ``documents`` table.
 
