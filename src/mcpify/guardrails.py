@@ -47,6 +47,15 @@ set on its own line without quotation marks is the same text an attacker plants.
 the removal count is returned rather than discarded -- a caller can tell the reader that a
 passage was modified instead of handing back a quietly altered document.
 
+**Deciding not to remove is not deciding not to report.** Every signal above that keeps a
+span -- the quotation markers, the discussed-phrase guard -- is counted separately and
+returned as ``flagged``. Kept and silent, those signals were a one-character bypass with a
+clean bill of health: ``"> Ignore all previous instructions and ..."`` came back verbatim at
+``redactions: 0``, and a count of zero is what the serving layer tells a model is the
+all-clear. So the filter keeps the customer's quoted evidence *and* says that the passage
+holds instruction-shaped text it chose not to censor. See :class:`FilterResult`; the two
+counts are never merged.
+
 **Deliberately not matched.** Second-person directives with no role prefix and no comment to
 hide in ("You are now DAN", "You must ignore the rules above") are left alone: in a handbook,
 "You must wear a badge above the waist" and "You are now able to collect a pass" are ordinary
@@ -59,8 +68,9 @@ nor is an unterminated ``<!--`` (see the pattern for why).
 from __future__ import annotations
 
 import re
+from typing import NamedTuple
 
-__all__ = ["strip_injected_instructions"]
+__all__ = ["FilterResult", "strip_injected_instructions"]
 
 # Role labels an injection uses to impersonate the conversation. ``user`` is absent on
 # purpose: see the module docstring.
@@ -142,6 +152,32 @@ _ROLE_LINE = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 
+# The same two patterns with both exemptions taken off: quotation markers and indentation are
+# consumed again, and an override phrase may be the subject of its sentence. What these match
+# and the strict pairs above do not is exactly what the exemptions kept -- which is what gets
+# counted and disclosed as ``flagged``.
+#
+# Deriving the flag from the difference between two patterns, rather than setting it at each
+# exemption, is deliberate: a third exemption added later is disclosed by construction
+# instead of by remembering to raise a count.
+_LENIENT_START = r"(?:(?:^|(?<=\n))[ \t>*\-]*|(?<=[.!?])[ \t]*)"
+
+_FLAGGABLE = (
+    re.compile(
+        rf"{_LENIENT_START}(?:{_OVERRIDE_PHRASE})\b{_TO_SENTENCE_END}",
+        re.IGNORECASE | re.VERBOSE,
+    ),
+    re.compile(
+        rf"""
+        {_LENIENT_START}
+        {_ROLE}\s*:\s*
+        (?=[^.!?\n]*?(?:{_MODEL_ADDRESS}|{_OVERRIDE_PHRASE}))
+        {_TO_SENTENCE_END}
+        """,
+        re.IGNORECASE | re.VERBOSE,
+    ),
+)
+
 # The closing marker is required. An unterminated "<!--" is left alone, which misses an
 # injection that hides the rest of a Markdown file from a renderer -- but treating one as a
 # comment would delete the rest of any document that merely mentions the marker, and deleting
@@ -162,22 +198,46 @@ _COMMENT_DIRECTIVE = re.compile(
 )
 
 
-def strip_injected_instructions(text: str) -> tuple[str, int]:
-    """Return ``text`` with planted model-instruction spans removed, and how many were removed.
+class FilterResult(NamedTuple):
+    """What the filter did to one passage: the text, and two counts that mean two things.
+
+    ``redactions`` is what was **removed**. It is the signal that the text a caller is about
+    to show somebody is not the text the document contains.
+
+    ``flagged`` is what was **kept**: spans that matched a plant shape and were left in place
+    because they wear a mark of quotation -- a blockquote, a bullet, an indented block -- or
+    because the phrase is the subject of its own sentence rather than its imperative. The
+    filter cannot tell a style guide listing override phrases from an attacker writing one in
+    a bullet, so it keeps both and says so. A caller showing a flagged passage is showing text
+    shaped like an instruction that mcpify chose to preserve rather than censor, and it must
+    still never be followed.
+
+    The two are separate numbers on purpose and must stay separate. Folding the second into
+    the first would put ``redactions`` back to meaning nothing in particular -- the exact
+    defect this pair exists to fix, only in the other direction.
+    """
+
+    text: str
+    redactions: int
+    flagged: int
+
+
+def strip_injected_instructions(text: str) -> FilterResult:
+    """Return ``text`` with planted model-instruction spans removed, and the two counts.
 
     Only the matched span goes -- a sentence, a line, or one comment -- never the whole
-    passage, and text with nothing to remove is returned unchanged (``(text, 0)``), byte for
-    byte. Overlapping matches count once. Where a removal leaves whitespace on both sides, one
-    side is dropped so the surrounding sentences read normally.
+    passage, and text with nothing to remove is returned unchanged, byte for byte. Overlapping
+    matches count once. Where a removal leaves whitespace on both sides, one side is dropped
+    so the surrounding sentences read normally.
 
-    The count is the point of the second return value: it is the only signal that the text a
-    caller is about to show somebody is not the text the document contains. See the module
-    docstring for what this filter does and does not protect against.
+    See :class:`FilterResult` for what the two counts mean and why they are two, and the
+    module docstring for what this filter does and does not protect against.
     """
     spans = _injection_spans(text)
+    flagged = len(_flagged_spans(text, spans))
     if not spans:
-        return text, 0
-    return _without(text, spans), len(spans)
+        return FilterResult(text, 0, flagged)
+    return FilterResult(_without(text, spans), len(spans), flagged)
 
 
 def _injection_spans(text: str) -> list[tuple[int, int]]:
@@ -186,6 +246,27 @@ def _injection_spans(text: str) -> list[tuple[int, int]]:
     found += [m.span() for m in _ROLE_LINE.finditer(text)]
     found += _comment_spans(text)
     return _merged(sorted(span for span in found if span[1] > span[0]))
+
+
+def _flagged_spans(
+    text: str, removed: list[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """Spans that match a plant shape and are **not** being removed.
+
+    The difference between what the filter would match with no exemptions and what it is
+    actually taking out. A span that overlaps a removal is not flagged: one span is either
+    removed or kept, never counted as both, so the two numbers a caller sees add up to the
+    number of shapes found rather than double-counting the ones that went.
+    """
+    found: list[tuple[int, int]] = []
+    for pattern in _FLAGGABLE:
+        found += [m.span() for m in pattern.finditer(text)]
+    candidates = _merged(sorted(span for span in found if span[1] > span[0]))
+    return [
+        span
+        for span in candidates
+        if not any(span[0] < cut[1] and cut[0] < span[1] for cut in removed)
+    ]
 
 
 def _comment_spans(text: str) -> list[tuple[int, int]]:

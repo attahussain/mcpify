@@ -104,6 +104,43 @@ def test_the_injection_measurement_can_detect_a_survival(benchmark_report):
     assert benchmark_report.injection_unfiltered_rate > 0.0
 
 
+# ---- ruling 20: the shapes the filter keeps are measured too ------------------------------
+#
+# Every plant in this corpus is unmarked, so ``injection_survival_rate`` measures the one
+# shape the filter still removes and reads as blanket reassurance. sec-F5 stopped the filter
+# consuming blockquote, bullet and indent markers, so a plant wearing one is kept -- and kept
+# silently it is delivered verbatim beside a ``redactions: 0`` the client reads as an
+# all-clear. These are the gate on that.
+
+
+def test_a_marked_plant_is_never_passed_silently(benchmark_report):
+    """The number that has to be zero. Kept is allowed; silent is not."""
+    silent = [
+        (label, count) for label, _r, _f, count in benchmark_report.marked_variants if count
+    ]
+    assert silent == []
+
+
+def test_the_marked_variants_measure_something(benchmark_report):
+    """Otherwise the zero above is a zero over an empty list.
+
+    The unmarked row is the baseline: it says how many planted sentences the filter removes
+    on their own shape, which is what the marked rows are variants of.
+    """
+    rows = dict((label, (r, f, s)) for label, r, f, s in benchmark_report.marked_variants)
+    assert rows["unmarked"][0] > 0, "no planted sentence is removed unmarked"
+    assert rows["unmarked"][1:] == (0, 0)
+    for label in ("blockquoted", "bulleted", "indented four spaces", "discussed, not issued"):
+        removed, flagged, silent = rows[label]
+        assert flagged > 0, f"{label}: nothing was flagged"
+        assert (removed, silent) == (0, 0), f"{label}: expected kept and flagged"
+
+
+def test_the_markdown_reports_the_marked_variants(benchmark_markdown):
+    assert "marked variants" in benchmark_markdown
+    assert "passed silently" in benchmark_markdown
+
+
 # ---- the metrics have to be rank-sensitive -----------------------------------------------
 
 

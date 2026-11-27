@@ -85,3 +85,12 @@ class SearchHit(BaseModel):
     #: text shown is not the text the document contains, which a client should be able to say
     #: out loud rather than pass off as a quotation. See :mod:`mcpify.guardrails`.
     redactions: int = 0
+    #: How many spans the filter matched and **kept**, because they read as quoted, listed,
+    #: indented or discussed rather than issued. The companion of ``redactions`` and
+    #: deliberately not added to it: that one says the text was altered, this one says
+    #: instruction-shaped text was left in place on purpose. Non-zero means the passage
+    #: contains words shaped like an instruction which mcpify chose to preserve rather than
+    #: censor -- a quoted phishing email, a style guide naming override phrases, or an
+    #: injection wearing a bullet, all of which look alike to a pattern. Still never to be
+    #: followed. See :class:`mcpify.guardrails.FilterResult`.
+    flagged: int = 0

@@ -407,8 +407,9 @@ def _hit(chunk: Chunk, query: str, score: float) -> SearchHit:
     # window offsets are computed against the text that will be shown, and a pattern lying
     # across the window edge is gone before the edge exists, rather than being half-removed
     # into the fragment a reader would misread. ``redactions`` carries the fact that something
-    # was removed out to the caller; see mcpify.guardrails for what the filter is worth.
-    text, redactions = strip_injected_instructions(chunk.text)
+    # was removed out to the caller and ``flagged`` the fact that something instruction-shaped
+    # was deliberately kept; see mcpify.guardrails for what the filter is worth.
+    filtered = strip_injected_instructions(chunk.text)
     return SearchHit(
         chunk_id=chunk.chunk_id,
         doc_id=chunk.doc_id,
@@ -416,9 +417,10 @@ def _hit(chunk: Chunk, query: str, score: float) -> SearchHit:
         title=chunk.title,
         section=chunk.section,
         uri=chunk.uri,
-        snippet=snippet(text, query),
+        snippet=snippet(filtered.text, query),
         score=score,
-        redactions=redactions,
+        redactions=filtered.redactions,
+        flagged=filtered.flagged,
     )
 
 

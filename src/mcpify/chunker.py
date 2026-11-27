@@ -55,17 +55,29 @@ _METADATA_SHARE = 4
 def _filtered(value: str, *, kind: str, uri: str) -> str:
     """``value`` with any planted instruction removed, logged if anything went.
 
-    Called on a title and on every section name, never on a body. The log line is the only
-    report of a removal made here -- see the module docstring on why there is no count.
+    Called on a title and on every section name, never on a body. The log lines are the only
+    report made here -- a chunk has no field to carry either count out to a client the way
+    ``SearchHit`` does, so a removal and a kept-but-flagged span are both disclosed to the
+    operator's log and nowhere else. See the module docstring.
     """
-    cleaned, removed = strip_injected_instructions(value)
-    if not removed:
+    result = strip_injected_instructions(value)
+    if result.flagged:
+        _log.warning(
+            "kept %d instruction-shaped span(s) in the %s of %s: they read as quoted or "
+            "discussed rather than issued",
+            result.flagged,
+            kind,
+            uri,
+        )
+    if not result.redactions:
         return value
-    cleaned = cleaned.strip()
     _log.warning(
-        "removed %d planted instruction span(s) from the %s of %s", removed, kind, uri
+        "removed %d planted instruction span(s) from the %s of %s",
+        result.redactions,
+        kind,
+        uri,
     )
-    return cleaned
+    return result.text.strip()
 
 
 def _bounded(value: str, limit: int) -> str:
