@@ -45,6 +45,12 @@ _log = logging.getLogger(__name__)
 _HEADING = re.compile(r"^#{1,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
 _PARAGRAPH_BREAK = re.compile(r"\n[ \t]*\n")
 
+#: A title and a section each get at most ``max_chars // _METADATA_SHARE`` characters, which
+#: is what bounds the chunk text rather than only the chunk body. Four leaves 500 characters
+#: each at the default budget: longer than any real heading, and short enough that a hostile
+#: one cannot dominate the passage a search returns.
+_METADATA_SHARE = 4
+
 
 def _filtered(value: str, *, kind: str, uri: str) -> str:
     """``value`` with any planted instruction removed, logged if anything went.
@@ -60,6 +66,16 @@ def _filtered(value: str, *, kind: str, uri: str) -> str:
         "removed %d planted instruction span(s) from the %s of %s", removed, kind, uri
     )
     return cleaned
+
+
+def _bounded(value: str, limit: int) -> str:
+    """``value`` cut to ``limit`` characters, so one heading cannot size a chunk.
+
+    A plain cut, not an elegant one: anything reaching this is already longer than any
+    heading a person writes, and a caller that has to reason about the length of what it got
+    is better served by one rule than by a word-boundary heuristic.
+    """
+    return value if len(value) <= limit else value[:limit].rstrip()
 
 
 def _sections(text: str) -> list[tuple[str, str]]:
@@ -89,17 +105,31 @@ def _sections(text: str) -> list[tuple[str, str]]:
 
 
 def _hard_split(paragraph: str, limit: int) -> list[str]:
-    """Split one over-budget paragraph, preferring whitespace boundaries."""
+    """Split one over-budget paragraph, preferring whitespace boundaries.
+
+    Walks the string by index. The obvious version -- ``rest = rest[cut:]`` once per piece --
+    copies the whole tail every 2,000 characters, which is quadratic: measured at 0.122 s for
+    1 MB, 0.568 s for 2 MB and 2.087 s for 4 MB, four times the work for twice the input,
+    extrapolating to about nine hours for a 500 MB file. One enormous paragraph is ordinary
+    input rather than a contrived one, because ``_PARAGRAPH_BREAK`` needs a blank line: any
+    newline-delimited export saved as .txt is a single paragraph.
+    """
     parts: list[str] = []
-    rest = paragraph
-    while len(rest) > limit:
-        cut = max(rest.rfind(" ", 0, limit + 1), rest.rfind("\n", 0, limit + 1))
-        if cut <= 0:
-            cut = limit
-        parts.append(rest[:cut].rstrip())
-        rest = rest[cut:].lstrip()
-    if rest:
-        parts.append(rest)
+    start, end = 0, len(paragraph)
+    while end - start > limit:
+        window = start + limit
+        cut = max(
+            paragraph.rfind(" ", start, window + 1), paragraph.rfind("\n", start, window + 1)
+        )
+        if cut <= start:
+            cut = window
+        parts.append(paragraph[start:cut].rstrip())
+        start = cut
+        # What ``rest.lstrip()`` did, without copying the tail to do it.
+        while start < end and paragraph[start].isspace():
+            start += 1
+    if start < end:
+        parts.append(paragraph[start:end])
     return parts
 
 
@@ -132,16 +162,20 @@ def chunk_document(
 ) -> list[Chunk]:
     """Split a document into chunks, each prefixed with "{title} — {section}".
 
-    `max_chars` bounds the chunk body only, not the prefix. The title and every section name
-    go through the injection filter first: see the module docstring for why that one thing is
-    filtered on the way into the index rather than on the way out of it.
+    `max_chars` bounds the chunk *body*; the title and the section are bounded separately, at
+    ``max_chars // _METADATA_SHARE`` each, so the whole chunk text is bounded too. The title
+    and every section name go through the injection filter first: see the module docstring for
+    why that one thing is filtered on the way into the index rather than on the way out of it.
     """
     if max_chars < 1:
         raise ValueError("max_chars must be positive")
-    title = _filtered(doc.title or "", kind="title", uri=uri)
+    metadata_limit = max_chars // _METADATA_SHARE
+    title = _bounded(_filtered(doc.title or "", kind="title", uri=uri), metadata_limit)
     chunks: list[Chunk] = []
     for raw_section, body in _sections(doc.text):
-        section = _filtered(raw_section, kind="section", uri=uri)
+        section = _bounded(
+            _filtered(raw_section, kind="section", uri=uri), metadata_limit
+        )
         prefix = " — ".join(p for p in (title, section) if p)
         for window in _windows(body, max_chars):
             chunks.append(

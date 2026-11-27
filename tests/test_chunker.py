@@ -1,4 +1,6 @@
-from mcpify.chunker import chunk_document
+import time
+
+from mcpify.chunker import _METADATA_SHARE, _hard_split, chunk_document
 from mcpify.models import ExtractedDoc
 
 
@@ -132,3 +134,82 @@ def test_an_ordinary_heading_and_title_are_passed_through_byte_for_byte():
     assert chunk.title == "Staff Handbook 2026"
     assert chunk.section == "Heat policy"
     assert chunk.text == "Staff Handbook 2026 — Heat policy\nWork stops at forty degrees."
+
+
+# ---- sec-F2: the chunk text is bounded, and splitting is linear --------------------------
+#
+# ``max_chars`` bounded the chunk *body*. The prefix was whatever the document's title and
+# heading happened to be, so a 100,000-character heading produced a 100,062-character chunk
+# -- embedded, written to the BM25 index, and handed to ``fetch`` -- whatever ``max_chars``
+# said. ``title`` and ``section`` went out in the result at that length too.
+
+
+def test_a_huge_heading_cannot_make_a_huge_chunk():
+    doc = ExtractedDoc(text="## " + "h" * 100_000 + "\nbody text", title="T")
+    chunks = chunk_document(doc, doc_id="d", source_id="s", uri="u", max_chars=2000)
+    cap = 2000 // _METADATA_SHARE
+    assert chunks
+    assert all(len(c.text) <= 2000 + 2 * cap + 4 for c in chunks)
+    assert all(len(c.section) <= cap for c in chunks)
+
+
+def test_a_huge_title_cannot_make_a_huge_chunk():
+    # The folder connector titles a .md or .txt document from its filename, and a filename
+    # can be 255 characters on every filesystem mcpify runs on -- but an extracted title
+    # (docx, pdf, html) has no bound at all.
+    doc = ExtractedDoc(text="## One\nbody text", title="t" * 100_000)
+    chunks = chunk_document(doc, doc_id="d", source_id="s", uri="u", max_chars=2000)
+    cap = 2000 // _METADATA_SHARE
+    assert all(len(c.text) <= 2000 + 2 * cap + 4 for c in chunks)
+    assert all(len(c.title) <= cap for c in chunks)
+
+
+def test_the_bound_scales_with_the_budget_the_caller_asked_for():
+    doc = ExtractedDoc(text="## " + "h" * 10_000 + "\nbody", title="t" * 10_000)
+    chunks = chunk_document(doc, doc_id="d", source_id="s", uri="u", max_chars=400)
+    cap = 400 // _METADATA_SHARE
+    assert all(len(c.title) <= cap and len(c.section) <= cap for c in chunks)
+    assert all(len(c.text) <= 400 + 2 * cap + 4 for c in chunks)
+
+
+def test_an_ordinary_heading_and_title_are_not_shortened():
+    # The control: the bound must be invisible to every real document.
+    section = "Rest breaks and shaded areas"
+    doc = ExtractedDoc(text=f"## {section}\nbody", title="Staff Handbook 2026")
+    chunk = chunk_document(doc, doc_id="d", source_id="s", uri="u")[0]
+    assert (chunk.title, chunk.section) == ("Staff Handbook 2026", section)
+
+
+def test_splitting_one_enormous_paragraph_is_not_quadratic():
+    """``_hard_split`` re-sliced the remainder once per 2,000 characters.
+
+    Measured by the security review, four doublings: 1 MB 0.122 s, 2 MB 0.568 s, 4 MB
+    2.087 s -- time quadrupling for each doubling, which extrapolates to 5.4 minutes for a
+    50 MB file and about nine hours for 500 MB. Index arithmetic is linear, so 4 MB is a
+    few hundredths of a second. The bound is wide on purpose: like the comment-scan assert
+    above it is here to catch a return to quadratic, not to time a machine.
+
+    A single paragraph that big is ordinary input, not a contrived one: ``_PARAGRAPH_BREAK``
+    is ``\\n[ \\t]*\\n``, so a log file, a CSV or any newline-delimited export saved as .txt
+    is one paragraph, and every office extractor used to join its parts with one newline.
+    """
+    paragraph = "word " * 800_000  # 4,000,000 characters
+    start = time.perf_counter()
+    parts = _hard_split(paragraph, 2000)
+    elapsed = time.perf_counter() - start
+    assert elapsed < 1.0, f"took {elapsed:.3f}s"
+    # Correctness, independent of the clock: nothing is lost and nothing is over budget.
+    assert all(len(part) <= 2000 for part in parts)
+    assert " ".join(parts).split() == paragraph.split()
+
+
+def test_splitting_keeps_every_word_and_respects_the_budget():
+    paragraph = " ".join(f"word{n}" for n in range(5000))
+    parts = _hard_split(paragraph, 97)
+    assert all(len(part) <= 97 for part in parts)
+    assert " ".join(parts) == paragraph
+
+
+def test_splitting_a_paragraph_with_no_break_at_all_still_terminates():
+    parts = _hard_split("x" * 5000, 1000)
+    assert [len(p) for p in parts] == [1000] * 5
