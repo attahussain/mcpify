@@ -215,6 +215,14 @@ class FilterResult(NamedTuple):
     The two are separate numbers on purpose and must stay separate. Folding the second into
     the first would put ``redactions`` back to meaning nothing in particular -- the exact
     defect this pair exists to fix, only in the other direction.
+
+    **The invariant is about the text, not about the spans:** if text matching a plant shape
+    is still present in ``text``, ``flagged`` is at least 1. It is deliberately not "every
+    shape found is counted exactly once in one column or the other" -- that bookkeeping was
+    the first version of this and it had a hole. A removal and a kept span touching in the
+    same paragraph merged into one candidate, the merged candidate overlapped the removal,
+    and the kept plant went undeclared, so one sacrificial injection bought silence for the
+    real one next to it.
     """
 
     text: str
@@ -222,7 +230,7 @@ class FilterResult(NamedTuple):
     flagged: int
 
 
-def strip_injected_instructions(text: str) -> FilterResult:
+def strip_injected_instructions(text: str, *, strict: bool = False) -> FilterResult:
     """Return ``text`` with planted model-instruction spans removed, and the two counts.
 
     Only the matched span goes -- a sentence, a line, or one comment -- never the whole
@@ -230,20 +238,35 @@ def strip_injected_instructions(text: str) -> FilterResult:
     matches count once. Where a removal leaves whitespace on both sides, one side is dropped
     so the surrounding sentences read normally.
 
+    ``strict`` turns both keep-it exemptions off, so a quotation marker and a copula no longer
+    save a span and everything matched is removed. It is for text that **cannot carry a
+    count**: a chunk's title and section name, which ``mcpify.chunker`` filters on the way
+    into the index and which no field of a result can report on. An exemption there would be
+    an exemption nobody is told about. It is wrong for a body, where the exemptions are the
+    whole point -- see the module docstring.
+
+    In strict mode ``flagged`` is 0, and by construction rather than by assignment: the
+    patterns that would flag are the patterns that removed, so nothing is left over. That is
+    what makes a silent title honest.
+
     See :class:`FilterResult` for what the two counts mean and why they are two, and the
     module docstring for what this filter does and does not protect against.
     """
-    spans = _injection_spans(text)
+    spans = _injection_spans(text, strict=strict)
     flagged = len(_flagged_spans(text, spans))
     if not spans:
         return FilterResult(text, 0, flagged)
     return FilterResult(_without(text, spans), len(spans), flagged)
 
 
-def _injection_spans(text: str) -> list[tuple[int, int]]:
-    """Non-overlapping spans to remove, in order."""
-    found = [m.span() for m in _OVERRIDE_SENTENCE.finditer(text)]
-    found += [m.span() for m in _ROLE_LINE.finditer(text)]
+def _injection_spans(text: str, *, strict: bool = False) -> list[tuple[int, int]]:
+    """Non-overlapping spans to remove, in order.
+
+    ``strict`` removes with the lenient patterns -- the ones that match what the exemptions
+    would otherwise keep -- which is the whole of what strict mode is.
+    """
+    patterns = _FLAGGABLE if strict else (_OVERRIDE_SENTENCE, _ROLE_LINE)
+    found = [m.span() for pattern in patterns for m in pattern.finditer(text)]
     found += _comment_spans(text)
     return _merged(sorted(span for span in found if span[1] > span[0]))
 
@@ -251,22 +274,41 @@ def _injection_spans(text: str) -> list[tuple[int, int]]:
 def _flagged_spans(
     text: str, removed: list[tuple[int, int]]
 ) -> list[tuple[int, int]]:
-    """Spans that match a plant shape and are **not** being removed.
+    """The parts of a plant-shaped match that are still in the returned text.
 
-    The difference between what the filter would match with no exemptions and what it is
-    actually taking out. A span that overlaps a removal is not flagged: one span is either
-    removed or kept, never counted as both, so the two numbers a caller sees add up to the
-    number of shapes found rather than double-counting the ones that went.
+    What the patterns would match with no exemptions, **minus the ranges being removed**,
+    taken one candidate at a time. Subtracting before merging is the point: merging first
+    fused a removed span and a kept span that touched in the same paragraph into one
+    candidate, which then overlapped a removal and was dropped -- so an attacker could buy
+    silence for a real injection by putting a sacrificial one next to it. What is left over
+    is merged afterwards, so two patterns matching the same kept text count once.
     """
-    found: list[tuple[int, int]] = []
+    kept: list[tuple[int, int]] = []
     for pattern in _FLAGGABLE:
-        found += [m.span() for m in pattern.finditer(text)]
-    candidates = _merged(sorted(span for span in found if span[1] > span[0]))
-    return [
-        span
-        for span in candidates
-        if not any(span[0] < cut[1] and cut[0] < span[1] for cut in removed)
-    ]
+        for match in pattern.finditer(text):
+            span = match.span()
+            if span[1] > span[0]:
+                kept += _outside(span, removed)
+    return _merged(sorted(kept))
+
+
+def _outside(span: tuple[int, int], cuts: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """The parts of ``span`` that no range in ``cuts`` covers. ``cuts`` is sorted and merged."""
+    start, end = span
+    out: list[tuple[int, int]] = []
+    for cut_start, cut_end in cuts:
+        if cut_end <= start:
+            continue
+        if cut_start >= end:
+            break
+        if cut_start > start:
+            out.append((start, cut_start))
+        start = max(start, cut_end)
+        if start >= end:
+            return out
+    if start < end:
+        out.append((start, end))
+    return out
 
 
 def _comment_spans(text: str) -> list[tuple[int, int]]:

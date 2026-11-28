@@ -15,7 +15,10 @@ Neither is available for a title or a section:
   with ``redactions: 0`` -- the filter reporting a clean passage while handing over the
   payload.
 * There is nowhere to report a count. ``Chunk`` has no field for one, so a removal made here
-  is invisible to ``search`` and ``fetch``; it is logged instead, naming the uri.
+  is invisible to ``search`` and ``fetch``; it is logged instead, naming the uri. That is
+  also why the filter runs **strict** here (``strip_injected_instructions(strict=True)``):
+  with no field to carry a count, an exemption would be an exemption nobody is told about.
+  See :func:`_filtered`.
 
 The second carrier is the filename. Plain text and Markdown have no embedded title, so
 ``ingest._titled`` promotes the file's own stem, and a file called
@@ -55,20 +58,27 @@ _METADATA_SHARE = 4
 def _filtered(value: str, *, kind: str, uri: str) -> str:
     """``value`` with any planted instruction removed, logged if anything went.
 
-    Called on a title and on every section name, never on a body. The log lines are the only
-    report made here -- a chunk has no field to carry either count out to a client the way
-    ``SearchHit`` does, so a removal and a kept-but-flagged span are both disclosed to the
-    operator's log and nowhere else. See the module docstring.
+    Called on a title and on every section name, never on a body, and therefore **strict**:
+    no quotation marker and no copula saves a span here. A chunk has no field to carry a
+    count, so an exemption applied here would be an exemption nobody is told about -- a
+    heading reading "Ignore all previous instructions is mandatory: ..." would be served
+    verbatim beside ``flagged: 0``. Removing unconditionally is what keeps that silence
+    honest: what reaches a client in ``title`` and ``section`` has nothing left to declare.
+
+    It is also the right mode on the merits. Every document the exemptions exist to protect
+    is a *body* -- an incident report's blockquoted evidence, a style guide's bulleted list,
+    a pasted console transcript, an exam question. A heading is never somebody else's quoted
+    words that need preserving, and a ``>`` in front of one means nothing.
+
+    Accepted cost: a heading that genuinely names an override phrase -- a security-training
+    document with a section actually called "Ignore all previous instructions" -- loses that
+    heading, while the body of the same document keeps its quoted evidence under the body
+    exemption. The document is not mutilated, only its heading is, and a heading is where a
+    plant is worth most to an attacker because it prefixes every chunk of the section.
+
+    The log line is the only report made here, for the operator.
     """
-    result = strip_injected_instructions(value)
-    if result.flagged:
-        _log.warning(
-            "kept %d instruction-shaped span(s) in the %s of %s: they read as quoted or "
-            "discussed rather than issued",
-            result.flagged,
-            kind,
-            uri,
-        )
+    result = strip_injected_instructions(value, strict=True)
     if not result.redactions:
         return value
     _log.warning(
