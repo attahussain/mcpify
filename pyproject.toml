@@ -23,6 +23,13 @@ dependencies = [
     "lancedb>=0.41",
     "mcp>=2.3",
     "typer>=0.12",
+    # Not left to chance as a transitive dependency of typer. stdout is the MCP protocol
+    # channel, so the CLI tests assert *by stream* -- an error written to stdout has to fail
+    # a test -- and click's test runner only separates stdout from stderr from 8.2 onwards.
+    # Under 8.1 ``result.stderr`` raises, both streams arrive mixed in ``result.output``, and
+    # the stream discipline becomes unassertable, which is how errors on stdout stayed
+    # unnoticed through 27 mutations.
+    "click>=8.2",
 ]
 
 [project.scripts]

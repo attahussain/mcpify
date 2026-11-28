@@ -9,11 +9,19 @@ Point an LLM at your own documents. `mcpify` turns a folder of files into an MCP
 two tools — `search` and `fetch` — so a person or an organisation can ask their own model
 questions about their own content.
 
-**No API key. No network. Nothing leaves the machine.** Text is embedded locally by an ONNX
-model read from a directory on disk; the index is a local LanceDB table; the registry is a
-local SQLite file. `mcpify.embeddings` forces `HF_HUB_OFFLINE=1` before fastembed is
-imported, and the test suite runs with every non-loopback socket blocked so that the promise
-is held to rather than trusted.
+**Setup downloads the embedding model once: `mcpify download-model`, about 66 MB from
+`Qdrant/bge-small-en-v1.5-onnx-Q`.** It is the one command in mcpify that opens a socket, you
+run it on purpose, and it prints the repository, the size and the destination directory before
+it starts.
+
+**After that: no API key, no network, nothing leaves the machine.** Indexing, searching and
+serving are entirely local, and no API key is needed at any point for anything. Text is
+embedded by an ONNX model read from a directory on disk; the index is a local LanceDB table;
+the registry is a local SQLite file. `mcpify.embeddings` forces `HF_HUB_OFFLINE=1` before
+fastembed is imported, the test suite runs with every non-loopback socket blocked, and one
+test parses every module in the package and fails if a second network call site ever appears
+— so the promise is held to rather than trusted. `refresh` and `serve` never fetch anything:
+with the weights missing they fail and name `download-model` as the way out.
 
 **Read-only.** Nothing in mcpify writes to, renames, moves or deletes anything belonging to a
 source. The only state it writes is its own index and registry.
@@ -21,29 +29,81 @@ source. The only state it writes is its own index and registry.
 ## Quickstart
 
 ```bash
+python -m venv .venv
+.venv/bin/activate            # Windows: .venv\Scripts\activate
 pip install -e .
 
-# One-time: put the bge-small-en-v1.5 ONNX files somewhere mcpify can read them.
-# ~/.mcpify/models/embedding is the default; MCPIFY_EMBEDDING_MODEL_PATH overrides it.
-
+mcpify download-model         # once, ~66 MB, the only command that uses the network
 mcpify add folder --name handbook --path ~/Documents/handbook
 mcpify refresh --all
 mcpify list
 ```
+
+`download-model` writes to `~/.mcpify/models/embedding`, or to `MCPIFY_EMBEDDING_MODEL_PATH`
+if that is set. Running it again when the weights are already there costs one directory
+listing and downloads nothing.
+
+`refresh` indexes at roughly one document a second and prints progress as it goes, so a
+handbook of a few hundred files takes a few minutes. The first `serve` after that takes about
+three seconds to load the model before it answers anything.
 
 ```
 ID                                NAME      TYPE    STATUS  DOCS  CHUNKS  LAST REFRESH
 2ec7b7f9b2ce4078a9e47a1a6b21dd9d  handbook  folder  ready   184   421     2026-11-21T04:16:45+00:00
 ```
 
-Then connect a client. For Claude Desktop, add this to `claude_desktop_config.json`:
+Then connect a client. **Use the absolute path to the console script**, not the bare name
+`mcpify`: Claude Desktop launches the command itself, with no shell and no activated
+virtualenv, and resolves it against the system `PATH`. A `pip install -e .` into a venv does
+not put `mcpify` on the system `PATH`, so `"command": "mcpify"` gets you "disconnected" and no
+further explanation.
+
+Find the path with the venv activated:
+
+```bash
+which mcpify          # macOS / Linux
+where mcpify          # Windows
+```
+
+Then, in `claude_desktop_config.json` — on Windows:
 
 ```json
 {
   "mcpServers": {
     "mcpify": {
-      "command": "mcpify",
+      "command": "C:\\Users\\you\\projects\\mcpify\\.venv\\Scripts\\mcpify.exe",
       "args": ["serve"]
+    }
+  }
+}
+```
+
+on macOS or Linux:
+
+```json
+{
+  "mcpServers": {
+    "mcpify": {
+      "command": "/Users/you/projects/mcpify/.venv/bin/mcpify",
+      "args": ["serve"]
+    }
+  }
+}
+```
+
+If the weights are not in the default `~/.mcpify/models/embedding`, the client's environment
+will not have your shell's variables either, so say where they are explicitly:
+
+```json
+{
+  "mcpServers": {
+    "mcpify": {
+      "command": "/Users/you/projects/mcpify/.venv/bin/mcpify",
+      "args": ["serve"],
+      "env": {
+        "MCPIFY_EMBEDDING_MODEL_PATH": "/Users/you/models/bge-small-en-v1.5-onnx",
+        "MCPIFY_DATA_DIR": "/Users/you/.mcpify"
+      }
     }
   }
 }
@@ -51,7 +111,9 @@ Then connect a client. For Claude Desktop, add this to `claude_desktop_config.js
 
 Restart the client and ask it something. `mcpify serve` speaks MCP over stdin and stdout and
 prints every human-facing message to stderr, so nothing it says can corrupt the protocol
-stream.
+stream. If the client says "disconnected", run the same command yourself in a terminal: the
+reason will be on stderr, and the two most common ones are a `command` that does not resolve
+and missing weights.
 
 `mcpify serve` only reads. Run `mcpify refresh` again whenever the folder changes — a document
 whose bytes have not changed is skipped, so a refresh over an unchanged folder costs one hash

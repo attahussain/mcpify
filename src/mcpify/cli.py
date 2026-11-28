@@ -57,6 +57,50 @@ app = typer.Typer(
 
 _HEADER = ("ID", "NAME", "TYPE", "STATUS", "DOCS", "CHUNKS", "LAST REFRESH")
 
+#: The Hugging Face repository the embedding weights come from -- the same string CI fetches
+#: and the same quantised ONNX export the benchmark numbers were measured with.
+EMBEDDING_MODEL_REPO = "Qdrant/bge-small-en-v1.5-onnx-Q"
+
+#: The files :class:`mcpify.embeddings.Embedder` insists on. Named here, rather than left for
+#: a reader to find in ``embeddings.py``, because this list is half of the answer to "the
+#: model directory is missing something -- what?". A test holds it to
+#: ``embeddings._REQUIRED_FILES`` so the two cannot drift apart.
+EMBEDDING_MODEL_FILES = (
+    "model_optimized.onnx",
+    "config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+)
+
+#: Roughly what the download costs, so an operator reads the size before it starts rather
+#: than after. Almost all of it is ``model_optimized.onnx``.
+EMBEDDING_MODEL_SIZE = "about 66 MB"
+
+
+def _version_callback(value: bool) -> None:
+    if value:
+        typer.echo(f"mcpify {__version__}")
+        raise typer.Exit
+
+
+@app.callback()
+def _app_callback(
+    version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            callback=_version_callback,
+            is_eager=True,
+            help="Print the version and exit.",
+        ),
+    ] = False,
+) -> None:
+    # No docstring: Typer would use it as the app's help text, which is set on ``Typer``
+    # above. The version string already existed and was printed in ``serve``'s banner; a
+    # person asking "which mcpify is this?" had to start the server to find out.
+    return
+
 
 # ---- commands ----------------------------------------------------------------------------
 
@@ -170,6 +214,41 @@ def remove(
     typer.echo(f"removed {source.type} source {source.name!r} and its {removed} chunks")
 
 
+@app.command("download-model")
+def download_model() -> None:
+    """Download the embedding model weights. The only command here that uses the network.
+
+    Nothing else in mcpify opens a socket. Indexing, searching and serving are entirely
+    local and no API key is involved anywhere; this one command exists because the weights
+    have to arrive from somewhere, and fetching them silently on a first ``refresh`` would
+    make "no network" false without telling anybody. So it is a command you run on purpose,
+    it prints what it is about to fetch and where before it starts, and it is never called
+    by ``refresh`` or ``serve`` -- those fail with a message naming this command instead.
+
+    Already-present weights are reported and nothing is downloaded, so running it twice is
+    safe and costs one directory listing.
+    """
+    destination = Path(_settings().embedding_model_path)
+    if not _missing_model_files(destination):
+        typer.echo(f"embedding model already present in {destination}")
+        return
+    _note(
+        f"downloading {EMBEDDING_MODEL_REPO} ({EMBEDDING_MODEL_SIZE}) into {destination}\n"
+        f"this is the only command in mcpify that uses the network."
+    )
+    try:
+        _fetch_model(EMBEDDING_MODEL_REPO, destination)
+    except Exception as exc:  # noqa: BLE001 - the hub raises a dozen types; all read the same
+        _fail(f"could not download {EMBEDDING_MODEL_REPO} into {destination}: {exc}")
+    missing = _missing_model_files(destination)
+    if missing:
+        _fail(
+            f"the download finished but {destination} is still missing: "
+            f"{', '.join(missing)}"
+        )
+    typer.echo(f"embedding model ready in {destination}")
+
+
 @app.command()
 def serve() -> None:
     """Serve the indexed sources to an MCP client over stdin and stdout.
@@ -207,17 +286,67 @@ def _registry() -> Registry:
     return Registry.from_settings(_settings())
 
 
+def _missing_model_files(directory: Path) -> list[str]:
+    """Which of :data:`EMBEDDING_MODEL_FILES` are not in ``directory``, in declaration order.
+
+    Deliberately not ``Embedder``'s own check: this runs before the model is loaded and must
+    not import ``mcpify.embeddings``, which costs several seconds of ONNX and -- the part
+    that matters for ``download-model`` -- forces ``HF_HUB_OFFLINE=1`` as an import side
+    effect. An empty list means a load would find everything it needs.
+    """
+    return [name for name in EMBEDDING_MODEL_FILES if not (directory / name).is_file()]
+
+
+def _fetch_model(repo_id: str, destination: Path) -> None:
+    """Fetch the model weights into ``destination``. **The only network call site in mcpify.**
+
+    It is a function of its own for three reasons. The suite blocks every non-loopback
+    socket, so a test of ``download-model`` has to stub the fetch, and this is what it stubs.
+    ``tests/test_download_model.py`` scans the whole package for anything that could reach
+    the network and expects to find exactly this one place. And the offline flags have to be
+    cleared here: ``huggingface_hub`` reads ``HF_HUB_OFFLINE`` once, at import time, into a
+    module constant, so an inherited "1" -- which CI sets, and which ``mcpify.embeddings``
+    sets for the rest of the product -- would otherwise refuse the download the operator
+    just asked for by name.
+    """
+    import os
+
+    for var in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
+        os.environ.pop(var, None)
+
+    from huggingface_hub import snapshot_download
+
+    destination.mkdir(parents=True, exist_ok=True)
+    snapshot_download(
+        repo_id=repo_id,
+        local_dir=str(destination),
+        allow_patterns=list(EMBEDDING_MODEL_FILES),
+    )
+
+
 def _embedder(settings: Settings) -> Any:
-    """The embedding model, with a missing-weights error an operator can act on."""
+    """The embedding model, with a missing-weights error an operator can act on.
+
+    This message is the first thing a new user ever sees go wrong, and it used to be a dead
+    end: it named the directory and nothing else -- not the repository, not the five files,
+    not a command. It now names all of them, because the alternative to saying so is the
+    user reading ``embeddings.py``, which is what the reviewer had to do.
+    """
     from mcpify.embeddings import Embedder
 
     try:
         return Embedder.from_settings(settings)
     except FileNotFoundError as exc:
         _fail(
-            f"{exc}\nmcpify embeds text locally and never downloads anything. Put the "
-            f"bge-small-en-v1.5 ONNX files in that directory, or point "
-            f"MCPIFY_EMBEDDING_MODEL_PATH at them."
+            f"{exc}\n"
+            f"mcpify embeds text locally and never downloads anything on its own. Get the "
+            f"weights with:\n"
+            f"    mcpify download-model\n"
+            f"That fetches {EMBEDDING_MODEL_REPO} ({EMBEDDING_MODEL_SIZE}) into "
+            f"{settings.embedding_model_path} and is the only command in mcpify that uses "
+            f"the network. The files it puts there are "
+            f"{', '.join(EMBEDDING_MODEL_FILES)}. Set MCPIFY_EMBEDDING_MODEL_PATH to read "
+            f"them from somewhere else instead."
         )
 
 
