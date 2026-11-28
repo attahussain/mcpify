@@ -113,7 +113,13 @@ _LOCK_TIMEOUT = 300.0
 #:
 #: ``"1"`` is every build before the key had a version in it; such a row holds ``""`` and
 #: matches nothing, so it is re-indexed too.
-PIPELINE_VERSION = "2"
+#:
+#: ``"3"`` adds strict filtering of a title and a section name: in metadata there is no
+#: quotation or discussion exemption, so a heading that matched a plant shape is removed
+#: rather than kept. The same bytes therefore produce a different chunk text, which is
+#: exactly the condition stated above. This bump was missed when strict mode shipped, which
+#: is evidence that the rule needs restating at the call site and not only here.
+PIPELINE_VERSION = "3"
 
 
 class ConcurrentIngestError(RuntimeError):
