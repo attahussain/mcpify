@@ -1,8 +1,30 @@
-"""Convert a RawDoc's bytes into plain text."""
+"""Convert a RawDoc's bytes into plain text.
+
+Two things here are about what happens *after* extraction, and both were costing more than
+the document was worth.
+
+**Paragraphs, not one blob.** Every extractor joins its parts with a blank line.
+``chunker._PARAGRAPH_BREAK`` is ``\\n[ \\t]*\\n``, so a single newline is not a paragraph
+break -- and ``_docx``, ``_xlsx`` and ``_pptx`` all used one, which meant every office
+document arrived as a single paragraph however it was really structured. The chunker then had
+nothing to pack and sent the whole thing down the hard-split path, cutting chunks mid-sentence
+at a fixed width and (before that was made linear) paying quadratic re-slicing for a large
+file. Only ``_pdf`` escaped, because it already joined its pages with a blank line.
+
+**A zip is checked before it is opened.** A hand-built 65 KB ``.docx`` whose
+``word/document.xml`` inflated to 22 MB took 67 seconds in here alone and produced 9.2 million
+characters. :data:`MAX_UNPACKED_BYTES` and :data:`MAX_EXPANSION_RATIO` are both checked, each
+catching what the other does not: the ratio catches a small file that unpacks out of all
+proportion, the absolute size catches a large one that simply holds too much. Both are read
+from the zip's central directory, which is cheap and is what a well-formed archive declares --
+a hostile archive that *lies* about its member sizes is not caught by this, and catching that
+would need a bounded read of every member. Stated rather than implied, because the gap is real.
+"""
 
 from __future__ import annotations
 
 import io
+import zipfile
 from collections.abc import Callable
 from pathlib import PurePosixPath
 from urllib.parse import urlparse
@@ -12,6 +34,36 @@ from .models import ExtractedDoc, RawDoc
 
 class ExtractionError(Exception):
     """Raised when a payload cannot be turned into text."""
+
+
+#: The most a zip-based format (docx, xlsx, pptx) may unpack to, across every member. Sixty-
+#: four megabytes of text is tens of thousands of pages; nothing a person writes comes near
+#: it, and the connector's own file-size limit bounds the compressed side.
+MAX_UNPACKED_BYTES = 64 * 1024 * 1024
+
+#: The most a zip may unpack to as a multiple of its own size. Office XML is repetitive and
+#: compresses perhaps 20:1; the measured bomb was 339:1. A hundred and twenty leaves real
+#: documents alone and still refuses one built to expand.
+MAX_EXPANSION_RATIO = 120
+
+
+def _guard_zip(payload: bytes) -> None:
+    """Refuse a zip that declares more content than mcpify will unpack. See the docstring."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            unpacked = sum(info.file_size for info in archive.infolist())
+    except zipfile.BadZipFile as exc:
+        raise ExtractionError(f"not a readable zip archive: {exc}") from exc
+    if unpacked > MAX_UNPACKED_BYTES:
+        raise ExtractionError(
+            f"refusing a document that unpacks to {unpacked} bytes, over the "
+            f"{MAX_UNPACKED_BYTES}-byte limit"
+        )
+    if payload and unpacked / len(payload) > MAX_EXPANSION_RATIO:
+        raise ExtractionError(
+            f"refusing a document that expands {unpacked / len(payload):.0f} times, over the "
+            f"{MAX_EXPANSION_RATIO}x limit"
+        )
 
 
 _DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -81,6 +133,7 @@ def _pdf(payload: bytes) -> ExtractedDoc:
 def _docx(payload: bytes) -> ExtractedDoc:
     from docx import Document
 
+    _guard_zip(payload)
     doc = Document(io.BytesIO(payload))
     parts = [p.text for p in doc.paragraphs if p.text]
     for table in doc.tables:
@@ -88,14 +141,17 @@ def _docx(payload: bytes) -> ExtractedDoc:
             cells = [c.text for c in row.cells if c.text]
             if cells:
                 parts.append(" | ".join(cells))
+    # A blank line between parts, not one newline: see the module docstring. A paragraph in
+    # the document has to be a paragraph to the chunker.
     return ExtractedDoc(
-        text="\n".join(parts), title=doc.core_properties.title or None, metadata={}
+        text="\n\n".join(parts), title=doc.core_properties.title or None, metadata={}
     )
 
 
 def _xlsx(payload: bytes) -> ExtractedDoc:
     from openpyxl import load_workbook
 
+    _guard_zip(payload)
     wb = load_workbook(io.BytesIO(payload), read_only=True, data_only=True)
     try:
         parts: list[str] = []
@@ -106,7 +162,9 @@ def _xlsx(payload: bytes) -> ExtractedDoc:
                 if cells:
                     parts.append(" | ".join(cells))
         title = wb.properties.title or None
-        return ExtractedDoc(text="\n".join(parts), title=title, metadata={"sheets": len(wb.worksheets)})
+        return ExtractedDoc(
+            text="\n\n".join(parts), title=title, metadata={"sheets": len(wb.worksheets)}
+        )
     finally:
         wb.close()
 
@@ -114,6 +172,7 @@ def _xlsx(payload: bytes) -> ExtractedDoc:
 def _pptx(payload: bytes) -> ExtractedDoc:
     from pptx import Presentation
 
+    _guard_zip(payload)
     prs = Presentation(io.BytesIO(payload))
     parts: list[str] = []
     for i, slide in enumerate(prs.slides, start=1):
@@ -124,7 +183,7 @@ def _pptx(payload: bytes) -> ExtractedDoc:
         if slide.has_notes_slide and slide.notes_slide.notes_text_frame.text.strip():
             parts.append(slide.notes_slide.notes_text_frame.text)
     return ExtractedDoc(
-        text="\n".join(parts),
+        text="\n\n".join(parts),
         title=prs.core_properties.title or None,
         metadata={"slides": len(prs.slides)},
     )
