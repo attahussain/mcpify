@@ -300,6 +300,34 @@ class Registry:
         revision = self.indexed_revision(source_id, uri)
         return revision[0] if revision is not None else None
 
+    def document_uris(self, source_id: str) -> list[str]:
+        """Every uri this source has recorded as indexed, in a stable order.
+
+        What the index holds *for this source*, as far as the registry knows. A refresh needs
+        it to answer the one question a connector cannot: which documents the index holds
+        that the source no longer offers. Nothing enumerates the LanceDB table, so this is
+        the only list of them that exists.
+        """
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT uri FROM documents WHERE source_id = ? ORDER BY uri", (source_id,)
+            ).fetchall()
+        return [row["uri"] for row in rows]
+
+    def forget_document(self, source_id: str, uri: str) -> None:
+        """Forget that one document was indexed. One that was never recorded is a no-op.
+
+        Called *after* its chunks have been deleted, which is :meth:`record_indexed`'s
+        ordering in the other direction and for the same reason: this row is the only thing
+        that names the chunks. Forgetting it first and then failing would leave chunks in the
+        index that nothing would ever find in order to delete them; in this order a failure
+        leaves a recorded document whose chunks are gone, and the next refresh re-indexes it.
+        """
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM documents WHERE source_id = ? AND uri = ?", (source_id, uri)
+            )
+
     def document_count(self, source_id: str) -> int:
         """How many of a source's documents are recorded as indexed."""
         with self._connect() as conn:

@@ -191,12 +191,38 @@ def refresh(
         _note(f"refreshing {source.name!r} ({source.type})...")
         result = ingestor.run(source.id, progress=_progress(source.name))
         _clear_progress()
-        typer.echo(
-            f"{source.name}: indexed {result.documents} documents"
-            f" ({result.chunks} chunks) in {source.id}"
-        )
-        for uri, reason in result.skipped:
-            _note(f"  skipped {uri}: {reason}")
+        typer.echo(f"{source.name}: {_outcome(result)} in {source.id}")
+        _report_skips(result.skipped)
+
+
+def _outcome(result: Any) -> str:
+    """One line saying what a run did, in the words the number actually means.
+
+    "indexed 0 documents" was the message for an unchanged folder, which reads as a failure
+    -- and reads worse in a terminal, where the counter ticks up to 25 and the summary then
+    says 0. The number is right; it counts what was *written*, and writing nothing is the
+    correct outcome for a folder nobody has touched. So the zero case says that instead.
+    """
+    parts: list[str] = []
+    if result.documents:
+        parts.append(f"indexed {result.documents} documents ({result.chunks} chunks)")
+    else:
+        parts.append("no changes; every document was already up to date")
+    if result.removed:
+        parts.append(f"removed {result.removed} no longer in the source")
+    if result.skipped:
+        parts.append(f"skipped {len(result.skipped)}")
+    return ", ".join(parts)
+
+
+def _report_skips(skipped: list[tuple[str, str]]) -> None:
+    """One line per declined document, on stderr, shortest useful form.
+
+    Was four lines and some five hundred characters per skip, with the uri repeated four
+    times. One line, uri once, reason once.
+    """
+    for uri, reason in skipped:
+        _note(f"  skipped {uri}: {reason}")
 
 
 @app.command()

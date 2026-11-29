@@ -286,11 +286,15 @@ def test_refresh_twice_writes_nothing_the_second_time(cli, added_source, index):
     written = index.count(added_source.id)
     second = cli(["refresh", added_source.id])
     assert second.exit_code == 0
-    # The pipeline skips a document whose content hash is unchanged, so the second run
-    # reports zero documents while the index still holds every chunk.
+    # The pipeline skips a document whose content hash is unchanged, so the second run writes
+    # nothing while the index still holds every chunk.
     assert index.count(added_source.id) == written
-    assert "0 documents" in second.output
-    assert "0 documents" not in first.output
+    # Reported as "already up to date", not as "indexed 0 documents". The old number was
+    # correct and read as a failure -- worse in a terminal, where the progress counter ticks
+    # up to 25 and the summary then says zero. See ``cli._outcome``.
+    assert "already up to date" in second.stdout
+    assert "indexed" not in second.stdout
+    assert "indexed 2 documents" in first.stdout
 
 
 # ---- remove -----------------------------------------------------------------------------

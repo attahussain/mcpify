@@ -4,8 +4,8 @@ Config: ``{"path": "<a directory>"}``. Every file under it whose extension mcpif
 becomes one :class:`~mcpify.models.RawDoc`, with the file's bytes and the SHA-256 of those
 bytes so a later refresh can tell what changed.
 
-Two things about the walk are security properties rather than conveniences, and the tests for
-them are in ``tests/test_connector_folder.py``:
+Four things about the walk are security or governance properties rather than conveniences,
+and the tests for them are in ``tests/test_connector_folder.py``:
 
 * **It terminates.** Every directory is recorded by its *resolved* path before it is listed,
   so a link pointing back at an ancestor ends that branch instead of recursing for ever.
@@ -13,23 +13,34 @@ them are in ``tests/test_connector_folder.py``:
   before it is opened, so a link whose target lies outside the configured folder is not read
   even when the target is perfectly readable. The operator pointed mcpify at one folder; a
   link inside it is not consent to leave it.
+* **A hard link is checked separately, because resolving cannot see one.** A symlink and a
+  junction have a target that ``resolve()`` reveals; a *hard link* is a second real directory
+  entry for the same file, so a hard link inside the folder pointing at a file outside it
+  resolves to a path that is genuinely inside the root and passes the check above. There is
+  no portable way to ask "where are this file's other entries?", so a file with more than one
+  directory entry (``st_nlink > 1``) is skipped and reported rather than read. Files are also
+  de-duplicated on ``(st_dev, st_ino)`` as well as on resolved path, so one file reachable by
+  two names is one document.
+* **What it could not read, it says.** :attr:`FolderConnector.skipped` carries one
+  ``(uri, reason)`` for every entry the walk declined -- unreadable, over the size limit, a
+  hard link, outside the root -- and :attr:`FolderConnector.discovery_complete` says whether
+  the walk saw the whole tree. Both are read by the ingest pipeline: the first so a dropped
+  file is counted and printed instead of vanishing from every total, and the second because a
+  refresh may only conclude that a document was *deleted* from a walk that actually finished.
+  A directory that could not be listed makes its contents look deleted, and acting on that
+  would delete the chunks of documents that are still there.
 
-Both checks work on resolved paths, which is the only form that catches every case. On
+Both path checks work on resolved paths, which is the only form that catches every case. On
 Windows a *directory junction* is a link the filesystem follows but ``os.path.islink``
 reports as ``False``, so a guard written in terms of links would walk straight through one;
 resolving the path catches junctions, symlinks and ``..`` segments alike.
 
-A file reachable by two paths (a link inside the folder beside the real file) is yielded once,
-under its real path, so the same document is not indexed twice.
-
 Known limitations:
 
-* There is no size limit. A folder holding one enormous file will try to read it into memory.
-* Nothing is excluded by name: a folder containing ``.git`` or ``node_modules`` is walked
-  like any other, and only the extension list keeps most of it out.
-* Entries that cannot be listed or read -- a permission error, a broken link, a file deleted
-  between listing and reading -- are logged at warning level and skipped, so one bad file
-  cannot abort a walk over thousands of good ones.
+* The size limit is on one file, not on the walk: a folder of a million small files is still
+  a million documents.
+* The exclusion list is by exact name. A build directory called ``dist`` or ``target`` is
+  walked like any other, and only the extension list keeps most of it out.
 """
 
 from __future__ import annotations
@@ -37,7 +48,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -60,11 +71,66 @@ CONTENT_TYPES: dict[str, str] = {
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 }
 
+#: The largest file the connector will read, in bytes.
+#:
+#: There was no limit at all, and the whole file is held in memory twice -- once as bytes
+#: here and again as text after extraction -- so a 126 MB ``.txt`` dropped in a documents
+#: folder was read whole, twice, with nothing said about it. 64 MiB is chosen to sit past
+#: anything a handbook contains (a long scanned PDF is tens of megabytes; a policy document
+#: is kilobytes) and far short of the size that hurts. An over-size file is *skipped and
+#: reported*, never fatal: one outsized file in a folder of thousands must not end the run.
+MAX_FILE_BYTES = 64 * 1024 * 1024
+
+#: Entry names never walked into or read, matched on the name exactly as the directory lists
+#: it -- not on the resolved name, so a junction called ``.git`` is excluded too.
+#:
+#: Nothing was excluded by name before, and the cost was immediate rather than theoretical: a
+#: Markdown file placed under ``.git/`` was indexed and searchable after one
+#: ``mcpify refresh``. A repository's internals, a dependency tree and a bytecode cache are
+#: not documents anybody asked to have searched, and in ``.git`` they are specifically *old
+#: versions of* documents, which is worse than noise.
+EXCLUDED_NAMES = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".bzr",
+        "node_modules",
+        "__pycache__",
+        ".venv",
+        ".tox",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+    }
+)
+
 
 class FolderConnector:
-    """Discovers documents in a directory on this machine."""
+    """Discovers documents in a directory on this machine.
+
+    ``max_file_bytes`` and ``excluded_names`` are constructor arguments so an operator or a
+    future config key can raise the limit or extend the exclusions without editing this
+    module. ``get_connector`` builds one with the defaults above.
+    """
 
     type_name = "folder"
+
+    def __init__(
+        self,
+        *,
+        max_file_bytes: int = MAX_FILE_BYTES,
+        excluded_names: Collection[str] = EXCLUDED_NAMES,
+    ) -> None:
+        self._max_file_bytes = max_file_bytes
+        self._excluded_names = frozenset(excluded_names)
+        #: One ``(uri, reason)`` per entry this walk declined. Appended to as the walk runs,
+        #: so it is complete only once ``discover``'s iterator is exhausted.
+        self.skipped: list[tuple[str, str]] = []
+        #: Whether the last walk saw the whole tree. ``False`` until a walk finishes, and
+        #: ``False`` afterwards if any directory could not be listed. A caller may read "not
+        #: discovered" as "deleted" only when this is ``True`` -- see the module docstring.
+        self.discovery_complete = False
 
     def validate(self, config: dict[str, Any]) -> None:
         _root_of(config)
@@ -75,10 +141,44 @@ class FolderConnector:
         The config is checked before anything is returned, so a mistyped path raises from
         this call rather than from the first document; reading is lazy after that.
         """
-        return _documents(_root_of(config))
+        root = _root_of(config)
+        self.skipped = []
+        self.discovery_complete = False
+        return self._documents(root)
+
+    def _documents(self, root: Path) -> Iterator[RawDoc]:
+        walk = _Walk(root, self._excluded_names, self._max_file_bytes)
+        for path in walk.files():
+            payload = walk.read(path)
+            if payload is None:
+                continue
+            yield RawDoc(
+                uri=path.as_uri(),
+                title=path.stem,
+                payload=payload,
+                content_type=CONTENT_TYPES[path.suffix.lower()],
+                content_hash=hashlib.sha256(payload).hexdigest(),
+            )
+        # After the loop, not during it. A generator abandoned half way leaves
+        # ``discovery_complete`` ``False``, which is the honest answer: the tree was not
+        # fully seen, so nothing may be concluded about what is missing from it.
+        self.skipped = list(walk.skipped)
+        self.discovery_complete = walk.complete
 
 
 register_connector(FolderConnector)
+
+
+def _uri(path: Path) -> str:
+    """``path`` as a file uri, falling back to its text if it has no uri form.
+
+    A skip reason has to be able to name any path that reaches it, and a failure to *report*
+    a failure is the worst outcome available here.
+    """
+    try:
+        return path.as_uri()
+    except ValueError:  # pragma: no cover - every path here has been resolved
+        return str(path)
 
 
 def _root_of(config: dict[str, Any]) -> Path:
@@ -92,66 +192,163 @@ def _root_of(config: dict[str, Any]) -> Path:
         )
     root = Path(path).expanduser().resolve()
     if not root.is_dir():
+        # "not a directory" was also the message for a path that is not there at all, which
+        # sent people looking for the wrong mistake -- a typo reads as a permissions problem.
+        if not root.exists():
+            raise ConnectorConfigError(f"no such directory: {path}")
         raise ConnectorConfigError(f"not a directory: {path}")
     return root
 
 
-def _documents(root: Path) -> Iterator[RawDoc]:
-    for path in _walk(root):
-        payload = _read(path)
-        if payload is None:
-            continue
-        yield RawDoc(
-            uri=path.as_uri(),
-            title=path.stem,
-            payload=payload,
-            content_type=CONTENT_TYPES[path.suffix.lower()],
-            content_hash=hashlib.sha256(payload).hexdigest(),
-        )
+class _Walk:
+    """One traversal of one root, with what it refused and whether it finished.
 
-
-def _walk(root: Path) -> Iterator[Path]:
-    """Resolved paths of the supported files under ``root``, deepest-last and name-ordered.
-
-    Each directory's own files come before its subdirectories. The order is a function of the
-    tree alone, so two walks of an unchanged folder agree -- which is what lets a refresh
-    compare hashes rather than re-index everything.
+    A class rather than a generator function because a walk has three results and not one:
+    the files, the entries it declined, and whether it saw the whole tree. The second and
+    third are what let the pipeline report a dropped file and decide whether "not discovered"
+    may be read as "deleted".
     """
-    seen: set[Path] = set()
-    stack = [root]
-    while stack:
-        directory = stack.pop().resolve()
-        if not _claim(directory, root, seen):
-            continue
+
+    def __init__(
+        self, root: Path, excluded_names: Collection[str], max_file_bytes: int
+    ) -> None:
+        self._root = root
+        self._excluded = frozenset(excluded_names)
+        self._max_file_bytes = max_file_bytes
+        self.skipped: list[tuple[str, str]] = []
+        self.complete = True
+
+    def files(self) -> Iterator[Path]:
+        """Resolved paths of the supported files under the root, deepest-last, name-ordered.
+
+        Each directory's own files come before its subdirectories. The order is a function of
+        the tree alone, so two walks of an unchanged folder agree -- which is what lets a
+        refresh compare hashes rather than re-index everything.
+        """
+        seen: set[Path] = set()
+        identities: set[tuple[int, int]] = set()
+        stack = [self._root]
+        while stack:
+            directory = stack.pop().resolve()
+            if not self._claim(directory, seen):
+                continue
+            try:
+                entries = sorted(directory.iterdir())
+            except OSError as exc:
+                # The one case that must not be read as "these documents are gone": what is
+                # in here is unknown, so the walk is no longer complete.
+                _log.warning(
+                    "skipping directory that cannot be listed: %s (%s)", directory, exc
+                )
+                self.skipped.append((_uri(directory), f"directory cannot be listed: {exc}"))
+                self.complete = False
+                continue
+            subdirectories = []
+            for entry in entries:
+                # On the listed name, before resolving: a junction named ``.git`` is excluded
+                # by what it is called here, not by what it points at.
+                if entry.name in self._excluded:
+                    continue
+                real = entry.resolve()
+                if real.is_dir():
+                    subdirectories.append(real)
+                elif (
+                    real.suffix.lower() in CONTENT_TYPES
+                    and self._claim(real, seen)
+                    and self._usable_file(real, identities)
+                ):
+                    yield real
+            # Reversed, because the stack is popped from the end and the names are sorted.
+            stack.extend(reversed(subdirectories))
+
+    def read(self, path: Path) -> bytes | None:
+        """The file's bytes, or ``None`` with the reason recorded in :attr:`skipped`.
+
+        The size is taken from the directory entry before anything is read, so an over-size
+        file costs a ``stat`` rather than its own length in memory. A file that could not be
+        read used to return ``None`` and be logged at warning level through
+        ``logging.lastResort``, which meant an ACL-denied document left the summary saying
+        "indexed 1 documents", ``mcpify list`` saying "ready 1 1", and no trace anywhere a
+        user would look.
+        """
         try:
-            entries = sorted(directory.iterdir())
+            size = path.stat().st_size
         except OSError as exc:
-            _log.warning("skipping directory that cannot be listed: %s (%s)", directory, exc)
-            continue
-        subdirectories = []
-        for entry in entries:
-            real = entry.resolve()
-            if real.is_dir():
-                subdirectories.append(real)
-            elif real.suffix.lower() in CONTENT_TYPES and _claim(real, root, seen):
-                yield real
-        # Reversed, because the stack is popped from the end and the names are sorted.
-        stack.extend(reversed(subdirectories))
+            return self._skip(path, f"cannot be read: {exc}")
+        if size > self._max_file_bytes:
+            return self._skip(
+                path,
+                f"is {size} bytes, over the {self._max_file_bytes}-byte limit for one file",
+            )
+        try:
+            return path.read_bytes()
+        except OSError as exc:
+            return self._skip(path, f"cannot be read: {exc}")
 
+    def _skip(self, path: Path, reason: str) -> None:
+        _log.warning("skipping %s: %s", path, reason)
+        self.skipped.append((_uri(path), reason))
+        return None
 
-def _claim(real: Path, root: Path, seen: set[Path]) -> bool:
-    """Record ``real`` as visited and say whether to use it.
+    def _usable_file(self, real: Path, identities: set[tuple[int, int]]) -> bool:
+        """Whether this file may be read, on grounds ``resolve()`` cannot settle.
 
-    ``False`` when it has been visited already -- which is what ends a cycle -- or when it
-    resolves outside ``root``, which is what stops a link out of the folder being read.
-    """
-    if real in seen:
-        return False
-    seen.add(real)
-    if not _within_root(real, root):
-        _log.warning("skipping %s: it resolves outside the source folder %s", real, root)
-        return False
-    return True
+        ``st_nlink > 1`` means the file has a second directory entry somewhere, and nothing
+        portable will say where. Inside the root it is a duplicate; outside it, it is a read
+        of a file the operator never pointed mcpify at, through a path that resolves
+        perfectly well *inside* the folder -- which is why this is a separate check and not a
+        replacement for ``_within_root``. Refusing it is the conservative answer, and it is
+        reported, so an operator who meant it can see that it was declined.
+
+        The cost is a false positive that has to be accepted: a *benign* hard link, both of
+        whose entries are inside the folder, is also refused -- both of them, and both are
+        reported, which is why this check runs before the identity de-duplication below. An
+        operator who did that on purpose can see which two paths were declined. The trade is
+        deliberate: the only way to tell the benign case from the leak is to enumerate every
+        entry of the file, which no portable interface offers.
+
+        The identity check afterwards is for the duplicate ``st_nlink`` cannot see either: on
+        Linux the same file exposed under the folder twice through a bind mount has two real
+        resolved paths and a link count of one, so neither the ``seen`` set nor ``st_nlink``
+        catches it, and the document would be indexed twice.
+        """
+        try:
+            st = real.stat()
+        except OSError as exc:
+            return bool(self._skip(real, f"cannot be read: {exc}"))
+        if st.st_nlink > 1:
+            return bool(
+                self._skip(
+                    real,
+                    "has more than one directory entry (a hard link); mcpify cannot show "
+                    "that every entry is inside the source folder, so it is not read",
+                )
+            )
+        identity = (st.st_dev, st.st_ino)
+        if identity != (0, 0):
+            if identity in identities:
+                return False
+            identities.add(identity)
+        return True
+
+    def _claim(self, real: Path, seen: set[Path]) -> bool:
+        """Record ``real`` as visited and say whether to use it.
+
+        ``False`` when it has been visited already -- which is what ends a cycle -- or when
+        it resolves outside the root, which is what stops a link out of the folder being read.
+        """
+        if real in seen:
+            return False
+        seen.add(real)
+        if not _within_root(real, self._root):
+            _log.warning(
+                "skipping %s: it resolves outside the source folder %s", real, self._root
+            )
+            self.skipped.append(
+                (_uri(real), f"resolves outside the source folder {self._root}")
+            )
+            return False
+        return True
 
 
 def _within_root(path: Path, root: Path) -> bool:
@@ -160,15 +357,9 @@ def _within_root(path: Path, root: Path) -> bool:
     Resolving is the point: a symlink, a Windows junction and a ``..`` segment are all
     invisible until the path is resolved. The comparison is by path component -- ``parents``,
     never a string prefix -- so ``/data/docs-backup`` is correctly outside ``/data/docs``.
+
+    What it cannot see is a hard link, whose resolved path really is inside the root. That is
+    ``_Walk._usable_file``'s job, and this one is unchanged by its arrival.
     """
     real, real_root = path.resolve(), root.resolve()
     return real == real_root or real_root in real.parents
-
-
-def _read(path: Path) -> bytes | None:
-    """The file's bytes, or ``None`` (logged) if it cannot be read."""
-    try:
-        return path.read_bytes()
-    except OSError as exc:
-        _log.warning("skipping file that cannot be read: %s (%s)", path, exc)
-        return None

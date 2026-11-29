@@ -46,6 +46,22 @@ class Connector(Protocol):
     lazy about ``config``: an unusable config raises :class:`ConnectorConfigError` from the
     call itself, not from the first document. A caller that wants only to check a config
     calls ``validate``.
+
+    Two attributes are **optional** and are read by the pipeline after the iterator is
+    exhausted. Both default safely for a connector that does not have them, so neither is
+    part of what a new connector must implement:
+
+    ``skipped``
+        ``[(uri, reason), ...]`` for every document the connector declined -- unreadable,
+        too large, or refused on a security ground. Read into ``IngestResult.skipped``, so a
+        dropped document is counted and printed rather than silently absent from every
+        total. Absent means "nothing to report".
+
+    ``discovery_complete``
+        ``True`` only when the walk saw the whole source. The pipeline deletes the chunks of
+        documents it did not discover, and may act on that **only** on this word: a partial
+        walk makes everything it missed look deleted. Absent is read as ``False``, so a
+        connector that says nothing never causes a deletion.
     """
 
     type_name: ClassVar[str]

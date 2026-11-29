@@ -244,7 +244,7 @@ connector → extract → chunk → embed → LanceDB          (mcpify refresh)
 
 | Module | Responsibility |
 | --- | --- |
-| `connectors/folder.py` | Walks a directory read-only. Stays inside it (resolved-path checks catch symlinks, Windows junctions and `..`) and terminates on cycles. |
+| `connectors/folder.py` | Walks a directory read-only. Stays inside it (resolved-path checks catch symlinks, Windows junctions and `..`; `st_nlink` catches hard links), skips `.git`, `node_modules` and friends by name, caps one file at 64 MiB, terminates on cycles, and reports everything it declined. |
 | `extract.py` | Text out of txt, md, html, pdf, docx, xlsx, pptx. |
 | `chunker.py` | Heading-aware chunks, each prefixed `{title} — {section}`. |
 | `embeddings.py` | Local ONNX embeddings. Offline is forced before fastembed is imported. |
@@ -296,17 +296,24 @@ prints its table to the job summary without gating the build.
 
 ## Known limitations
 
-* **A document deleted from a source keeps its chunks.** Nothing enumerates the index, so a
-  refresh cannot tell "this document is gone" from "this document was not discovered". Remove
-  and re-add the source to clear them.
+* **A chunk no registry row names is invisible.** The refresh's reconcile pass removes the
+  chunks of documents a source no longer offers, driven by the registry's record of what it
+  indexed; nothing enumerates the LanceDB table itself, so a chunk orphaned by a crash
+  between two writes survives until the source is removed and re-added.
 * **`title` and `section` are not sanitised**, only `text` and `snippet`. A planted instruction
   inside a heading survives into a result.
 * **No ANN index.** Vector search is an exact flat scan, expected to matter past roughly
   100k chunks.
 * **No per-token source scoping.** `search`'s `sources` argument is a client-supplied filter,
   not a security boundary.
-* **No size limit anywhere.** A folder holding one enormous file will try to read it into
-  memory.
+* **The size limit is per file, not per run.** The `folder` connector refuses a single file
+  over 64 MiB and reports it as skipped; nothing caps a walk, so a folder of a million small
+  files is still a million documents.
+* **A hard-linked file is not read.** A hard link is a second directory entry for the same
+  file, so one inside the folder pointing at a file outside it resolves to a path that
+  genuinely is inside — and nothing portable will enumerate a file's other entries. Any file
+  with more than one directory entry is therefore skipped and reported, including the benign
+  case where both entries are inside the folder.
 * **Two ingests of one source at once would interleave.** Nothing locks a source.
 * **`folder` is the only connector.** Site, database and document-library connectors are
   design, not code.

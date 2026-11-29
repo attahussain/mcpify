@@ -47,15 +47,29 @@ lock is held across the status writes too, so one run's ``error`` can no longer 
 another's ``ready`` and leave a complete source marked broken. A run that cannot take the
 lock raises :class:`ConcurrentIngestError` without touching the source.
 
+**A document the source no longer offers has its chunks deleted.** After the walk, every uri
+the registry records for this source and the walk did not see is removed: its chunks, then
+its ``documents`` row. Serving a passage out of a file somebody deleted is handing back
+content the organisation believes it has removed, which for policy documents is a governance
+failure and not a missing convenience. This is also what makes a rename work, including a
+case-only rename on Windows: the new name is indexed as a new document and the old one is
+reconciled away, rather than both being served.
+
+The pass is deliberately conservative in one direction. It runs **only** when the connector
+says the walk completed (``discovery_complete``), and a connector that does not say so gets
+no reconcile at all. One directory that could not be listed makes everything under it look
+undiscovered, and deleting on that evidence would remove the chunks of documents that are
+still there. A file that *was* seen but could not be read -- an ACL denial, an over-size file
+-- counts as present for the same reason: the connector reports it in ``skipped`` and its uri
+joins the discovered set. See :meth:`Ingestor._reconcile`.
+
 Known limitations, each deliberate and none of them fixed here:
 
-* **A document deleted from the source keeps its chunks.** Nothing enumerates the index, so a
-  refresh cannot tell "this document is gone" from "this document was not discovered". Its
-  chunks, its ``documents`` row and its share of both counts all survive until the source is
-  removed (``Registry.remove`` plus ``DocumentIndex.delete_source``) and re-added. An edited
-  document is handled; a deleted one is not.
-* **The whole document is held in memory**, by the connector and again as text. There is no
-  size limit anywhere in the path.
+* **The reconcile pass is per source, driven by the registry.** A chunk in the index that no
+  ``documents`` row names -- which only a crash between two writes can produce -- is still
+  invisible to it, because nothing enumerates the LanceDB table.
+* **The whole document is held in memory**, by the connector and again as text. The connector
+  caps one file's size (``folder.MAX_FILE_BYTES``); nothing caps the run.
 """
 
 from __future__ import annotations
@@ -148,14 +162,20 @@ class IngestResult:
     changed reports zero and zero. What the source holds in total is on the ``Source`` record,
     in ``doc_count`` and ``chunk_count``.
 
-    ``skipped`` is one ``(uri, reason)`` per document whose extraction failed. A document
-    skipped because it had not changed is not in here -- it is not a problem, and it is
-    already visible in ``documents`` not rising.
+    ``skipped`` is one ``(uri, reason)`` per document this run declined: extraction failed,
+    or the connector could not read it, or it was over the connector's size limit, or it was
+    a hard link whose other directory entries could not be shown to lie inside the source. A
+    document skipped because it had not *changed* is not in here -- that is not a problem,
+    and it is already visible in ``documents`` not rising.
+
+    ``removed`` counts documents whose chunks this run deleted because the source no longer
+    offers them. See :meth:`Ingestor._reconcile`.
     """
 
     documents: int = 0
     chunks: int = 0
     skipped: list[tuple[str, str]] = field(default_factory=list)
+    removed: int = 0
 
 
 def document_id(source_id: str, uri: str) -> str:
@@ -289,12 +309,18 @@ class Ingestor:
         # against the source and not against a document.
         connector = get_connector(source_type)
         discovered = connector.discover(dict(config))
-        total = len(discovered) if isinstance(discovered, Sized) else None
+        total = _total_of(discovered)
 
         documents = chunks = done = 0
         skipped: list[tuple[str, str]] = []
+        # Every uri the source still offers, whether or not this run wrote it -- which has to
+        # include the ones it declined. A file the connector could not read is *present* and
+        # unreadable, not deleted, and the reconcile pass below would otherwise take an
+        # ACL-denied document for a removed one and delete its chunks.
+        present: set[str] = set()
         for raw in discovered:
             done += 1
+            present.add(raw.uri)
             written = self._ingest_document(source_id, raw, skipped)
             if written is not None:
                 documents += 1
@@ -302,14 +328,19 @@ class Ingestor:
             if progress is not None:
                 progress(IngestProgress(done=done, total=total))
 
+        connector_skips = list(getattr(connector, "skipped", ()))
+        skipped.extend(connector_skips)
+        present.update(uri for uri, _reason in connector_skips)
+        removed = self._reconcile(source_id, connector, present)
+
         # Once, here, and never once per document. Bringing the search indices up to date is
         # an ``optimize()`` over the whole table whose cost rises as the table grows, so
         # doing it per document made a run super-linear: 94.2% of wall time at 800
         # documents, 1,384 s against 116 s for the same corpus. It still runs on every run
-        # that wrote something, so the index is never left stale between runs, and this is
-        # the only caller -- a serving process never writes. See
+        # that changed the table -- a deletion counts -- so the index is never left stale
+        # between runs, and this is the only caller: a serving process never writes. See
         # ``DocumentIndex.refresh_indices``.
-        if documents:
+        if documents or removed:
             self._index.refresh_indices()
 
         self._registry.set_counts(
@@ -319,7 +350,44 @@ class Ingestor:
         )
         self._registry.mark_refreshed(source_id)
         self._registry.set_status(source_id, "ready")
-        return IngestResult(documents=documents, chunks=chunks, skipped=skipped)
+        return IngestResult(
+            documents=documents, chunks=chunks, skipped=skipped, removed=removed
+        )
+
+    def _reconcile(self, source_id: str, connector: object, present: set[str]) -> int:
+        """Delete the chunks of documents the source no longer offers. Ruling 16.
+
+        A document removed from a folder used to keep its chunks for ever: nothing
+        enumerated the index, so a refresh could not tell "this document is gone" from "this
+        document was not discovered". For the policy documents this product is for, that is
+        not a missing nicety -- serving a passage out of a deleted file is handing back
+        content the organisation believes it has removed, and wave 1's fix made it worse by
+        making stale chunks visible to a *running* server immediately rather than only after
+        a restart.
+
+        **It only runs on a walk that finished.** The connector has to say so, through
+        ``discovery_complete``, and the default for a connector that does not is ``False``:
+        nothing is deleted without a positive statement that the whole source was seen. One
+        directory that could not be listed makes every document under it look undiscovered,
+        and deleting on that evidence would destroy the chunks of documents that are still
+        there -- the exact inverse of the failure this fixes, and the worse of the two.
+
+        Chunks first, then the registry row, which is :meth:`Registry.forget_document`'s
+        contract and the same ordering as ``remove`` in the CLI: the row is the only thing
+        that names the chunks.
+        """
+        if not getattr(connector, "discovery_complete", False):
+            _log.info(
+                "source %s: not reconciling deletions -- the source was not fully walked",
+                source_id,
+            )
+            return 0
+        gone = [uri for uri in self._registry.document_uris(source_id) if uri not in present]
+        for uri in gone:
+            _log.info("source %s: %s is no longer in the source; removing it", source_id, uri)
+            self._index.delete_document(document_id(source_id, uri))
+            self._registry.forget_document(source_id, uri)
+        return len(gone)
 
     def _ingest_document(
         self, source_id: str, raw: RawDoc, skipped: list[tuple[str, str]]
@@ -355,6 +423,15 @@ class Ingestor:
         self._index.upsert_chunks(new)
         self._registry.record_indexed(source_id, raw.uri, raw.content_hash, PIPELINE_VERSION)
         return len(new)
+
+
+def _total_of(discovered: object) -> int | None:
+    """How many documents the connector says it has, or ``None`` if it will not say.
+
+    A made-up total is worse than none: a progress counter that lies is read once and then
+    distrusted for ever.
+    """
+    return len(discovered) if isinstance(discovered, Sized) else None
 
 
 def _titled(extracted: ExtractedDoc, raw: RawDoc) -> ExtractedDoc:
