@@ -322,14 +322,14 @@ def test_a_file_that_could_not_be_read_is_present_not_deleted(
 
     ingestor.run(source.id)
     assert _chunks_for(index, source.id, folder / "heat.md") > 0
-    real_read_bytes = Path.read_bytes
+    real_open = Path.open
 
-    def read_bytes(self):
+    def opener(self, *args, **kwargs):
         if self.name == "heat.md":
             raise PermissionError(13, "Permission denied")
-        return real_read_bytes(self)
+        return real_open(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(Path, "open", opener)
     result = ingestor.run(source.id)
 
     assert result.removed == 0

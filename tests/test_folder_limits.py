@@ -88,6 +88,88 @@ def test_an_over_size_file_does_not_end_the_walk(folder):
     assert _names(_docs(connector, folder)) == {"aaa", "heat", "scaffolding"}
 
 
+def test_a_file_that_grows_past_the_limit_while_being_read_is_skipped(folder, monkeypatch):
+    """The cap has to bound the *read*, not a number taken from the path beforehand.
+
+    ``path.stat()`` then ``path.read_bytes()`` is two syscalls against a name, so the size
+    checked is not the size read and the read has no ceiling. No attacker is needed: a file
+    being appended to while the walk runs -- a log, an export, a sync in progress -- stats
+    under the limit and reads over it, and that is the ordinary condition of the folders
+    people point mcpify at. On a writable share it is also the adversarial version.
+
+    Simulated by making the handle's first ``read`` return more than ``fstat`` promised,
+    which is precisely what a growing file does.
+    """
+    growing = folder / "growing.txt"
+    growing.write_bytes(b"x" * 16)
+    real_open = Path.open
+
+    def opener(self, *args, **kwargs):
+        handle = real_open(self, *args, **kwargs)
+        if self.name != "growing.txt":
+            return handle
+
+        class Growing:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._inner.__exit__(*exc)
+
+            def fileno(self):
+                return self._inner.fileno()
+
+            def read(self, size=-1):
+                return b"y" * (size if size and size > 0 else 2048)
+
+        return Growing(handle)
+
+    monkeypatch.setattr(Path, "open", opener)
+    connector = FolderConnector(max_file_bytes=1024)
+    docs = _docs(connector, folder)
+
+    assert _names(docs) == {"heat"}
+    assert not any(doc.title == "growing" for doc in docs)
+    uris = {uri.rsplit("/", 1)[-1]: reason for uri, reason in connector.skipped}
+    assert "growing.txt" in uris
+    assert "grew past" in uris["growing.txt"]
+    # Its own wording, not folded into "cannot be read": the file was read perfectly well
+    # and was simply too big by the time it finished.
+    assert "cannot be read" not in uris["growing.txt"]
+
+
+def test_the_read_is_bounded_even_when_it_is_refused(folder, monkeypatch):
+    """The backstop must not hold the whole file in order to find out it is too big.
+
+    Pinned on the argument the read is given rather than on the bytes returned, because the
+    bytes are what the limit is protecting against: a ``read()`` with no argument, or with
+    the file's own length, would defeat the purpose even with the length check in place.
+    """
+    (folder / "big.txt").write_bytes(b"x" * 64)
+    sizes: list[int] = []
+    real_open = Path.open
+
+    def opener(self, *args, **kwargs):
+        handle = real_open(self, *args, **kwargs)
+        if self.name != "big.txt":
+            return handle
+        real_read = handle.read
+
+        def read(size=-1):
+            sizes.append(size)
+            return real_read(size)
+
+        handle.read = read  # type: ignore[method-assign]
+        return handle
+
+    monkeypatch.setattr(Path, "open", opener)
+    _docs(FolderConnector(max_file_bytes=1024), folder)
+    assert sizes == [1025]
+
+
 def test_a_file_at_exactly_the_limit_is_read(folder):
     """The boundary belongs to the allowed side; an off-by-one here silently drops a file."""
     (folder / "exact.txt").write_bytes(b"x" * 1024)
@@ -283,18 +365,16 @@ def test_a_file_that_cannot_be_read_is_reported_with_its_uri(folder, monkeypatch
     The failure is injected rather than made with an ACL, because a real permission denial
     is not reproducible across the two operating systems CI runs.
     """
-    from pathlib import Path
-
     denied = folder / "restricted.md"
     denied.write_text(POLICY, encoding="utf-8")
-    real_read_bytes = Path.read_bytes
+    real_open = Path.open
 
-    def read_bytes(self):
+    def opener(self, *args, **kwargs):
         if self.name == "restricted.md":
             raise PermissionError(13, "Permission denied")
-        return real_read_bytes(self)
+        return real_open(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(Path, "open", opener)
     connector = FolderConnector()
     docs = _docs(connector, folder)
     assert _names(docs) == {"heat"}

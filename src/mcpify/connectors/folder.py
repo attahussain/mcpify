@@ -79,6 +79,9 @@ CONTENT_TYPES: dict[str, str] = {
 #: anything a handbook contains (a long scanned PDF is tens of megabytes; a policy document
 #: is kilobytes) and far short of the size that hurts. An over-size file is *skipped and
 #: reported*, never fatal: one outsized file in a folder of thousands must not end the run.
+#:
+#: It is enforced on the read and not only on a ``stat`` -- see :meth:`_Walk.read` for why a
+#: size taken from a path is not a bound on the bytes that arrive.
 MAX_FILE_BYTES = 64 * 1024 * 1024
 
 #: Entry names never walked into or read, matched on the name exactly as the directory lists
@@ -264,26 +267,47 @@ class _Walk:
     def read(self, path: Path) -> bytes | None:
         """The file's bytes, or ``None`` with the reason recorded in :attr:`skipped`.
 
-        The size is taken from the directory entry before anything is read, so an over-size
-        file costs a ``stat`` rather than its own length in memory. A file that could not be
-        read used to return ``None`` and be logged at warning level through
+        **The handle is the only thing trusted here.** Checking ``path.stat()`` and then
+        calling ``path.read_bytes()`` is two syscalls against a name, so the number checked
+        is not the number of bytes read, and the read itself has no ceiling at all. That
+        needs no attacker to bite: a file being appended to while the walk runs -- a log, an
+        export, a sync in progress -- stats under the cap and reads over it, and the folders
+        people point mcpify at are exactly the folders where that happens. A writable share
+        gives the adversarial version of the same gap.
+
+        So the file is opened once, ``fstat`` describes *that handle*, and the read is bounded
+        at ``limit + 1`` regardless. Both guards are kept and they are independent: the
+        ``fstat`` is what puts a real size in the skip reason, and the read ceiling is what
+        makes the cap true. A file that grew between the two gets its own wording, because
+        "cannot be read" would be a lie about a file that was read perfectly well and was
+        simply too big by the time it finished.
+
+        A file that could not be read used to return ``None`` and be logged through
         ``logging.lastResort``, which meant an ACL-denied document left the summary saying
         "indexed 1 documents", ``mcpify list`` saying "ready 1 1", and no trace anywhere a
-        user would look.
+        user would look. Every decline here goes through :meth:`_skip` instead.
         """
         try:
-            size = path.stat().st_size
+            with path.open("rb") as handle:
+                size = os.fstat(handle.fileno()).st_size
+                if size > self._max_file_bytes:
+                    return self._skip(
+                        path,
+                        f"is {size} bytes, over the {self._max_file_bytes}-byte limit for "
+                        f"one file",
+                    )
+                # One byte past the limit, so a file that is exactly at it still reads whole
+                # and anything beyond it is detectable without being held in full.
+                payload = handle.read(self._max_file_bytes + 1)
         except OSError as exc:
             return self._skip(path, f"cannot be read: {exc}")
-        if size > self._max_file_bytes:
+        if len(payload) > self._max_file_bytes:
             return self._skip(
                 path,
-                f"is {size} bytes, over the {self._max_file_bytes}-byte limit for one file",
+                f"grew past the {self._max_file_bytes}-byte limit for one file while it was "
+                f"being read",
             )
-        try:
-            return path.read_bytes()
-        except OSError as exc:
-            return self._skip(path, f"cannot be read: {exc}")
+        return payload
 
     def _skip(self, path: Path, reason: str) -> None:
         _log.warning("skipping %s: %s", path, reason)
