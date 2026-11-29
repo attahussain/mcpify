@@ -147,7 +147,7 @@ class FolderConnector:
         root = _root_of(config)
         self.skipped = []
         self.discovery_complete = False
-        return self._documents(root)
+        return _Discovery(self, root)
 
     def _documents(self, root: Path) -> Iterator[RawDoc]:
         walk = _Walk(root, self._excluded_names, self._max_file_bytes)
@@ -170,6 +170,45 @@ class FolderConnector:
 
 
 register_connector(FolderConnector)
+
+
+class _Discovery:
+    """The documents under a root, countable *before* they are read.
+
+    ``discover`` used to return a generator, which made the ``Sized`` branch in
+    ``mcpify.ingest`` dead code for the only shipped connector, so the progress counter read
+    ``N/? documents`` for ever. A counter with no total is close to useless on the run that
+    needs it: 400 small Markdown files took 6m48s, and a 5,000-document handbook is about 85
+    minutes that look exactly like a hang.
+
+    ``len()`` costs a second pass over the tree -- ``iterdir`` and one ``stat`` per candidate,
+    no file contents -- and is cached, so a caller that asks twice pays once. That is the
+    price of a real total and it is worth paying; the alternative was to read every document
+    into memory first in order to count them.
+
+    The total is a measurement taken a moment earlier, not a promise. A file added or removed
+    while the walk runs makes it off by one, which is what a progress total is allowed to be
+    -- unlike the counts in ``IngestResult``, which are what actually happened.
+    """
+
+    def __init__(self, connector: FolderConnector, root: Path) -> None:
+        self._connector = connector
+        self._root = root
+        self._total: int | None = None
+
+    def __len__(self) -> int:
+        if self._total is None:
+            # Its own walk, whose skips and completeness are thrown away: counting must not
+            # put entries in ``skipped`` that the real walk will report again, and must not
+            # leave ``discovery_complete`` set before anything has been discovered.
+            counting = _Walk(
+                self._root, self._connector._excluded_names, self._connector._max_file_bytes
+            )
+            self._total = sum(1 for _ in counting.files())
+        return self._total
+
+    def __iter__(self) -> Iterator[RawDoc]:
+        return self._connector._documents(self._root)
 
 
 def _uri(path: Path) -> str:

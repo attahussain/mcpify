@@ -303,7 +303,7 @@ def test_refresh_twice_writes_nothing_the_second_time(cli, added_source, index):
 def test_remove_deletes_source_and_its_chunks(cli, indexed_source, index, registry):
     before = index.count(indexed_source.id)
     assert before > 0
-    cli(["remove", indexed_source.id])
+    cli(["remove", indexed_source.id, "--yes"])
     assert index.count(indexed_source.id) == 0
     assert registry.get(indexed_source.id) is None
 
@@ -314,7 +314,7 @@ def test_remove_leaves_another_sources_chunks_alone(cli, registry, tmp_folder, i
     alpha, beta = registry.list()
     cli(["refresh", "--all"])
     assert index.count(beta.id) > 0
-    assert cli(["remove", alpha.id]).exit_code == 0
+    assert cli(["remove", alpha.id, "--yes"]).exit_code == 0
     assert index.count(alpha.id) == 0
     assert index.count(beta.id) > 0
     assert registry.get(beta.id) is not None
@@ -334,7 +334,7 @@ def test_remove_forgets_the_indexed_documents_so_a_new_source_reindexes(
     If it survived, a source added over the same folder would skip every document as
     already indexed while the index held none of its chunks.
     """
-    cli(["remove", indexed_source.id])
+    cli(["remove", indexed_source.id, "--yes"])
     cli(["add", "folder", "--name", "again", "--path", str(tmp_folder)])
     fresh = registry.list()[0]
     assert cli(["refresh", fresh.id]).exit_code == 0

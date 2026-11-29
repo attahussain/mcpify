@@ -927,12 +927,46 @@ def test_a_run_without_a_progress_callback_still_works(ingestor, folder_source):
     assert ingestor.run(folder_source.id).documents == 3
 
 
-def test_total_is_unknown_for_a_connector_that_streams(ingestor, folder_source):
-    # The folder connector yields documents lazily, so there is no count to report. Reporting
-    # a made-up total would be worse than reporting none.
+def test_total_is_known_for_the_folder_connector(ingestor, folder_source):
+    # It used to be ``None`` here: ``discover`` returned a bare generator, so the ``Sized``
+    # branch in ``_total_of`` was dead code for the only shipped connector and the CLI's
+    # counter read "N/? documents" for ever. A counter with no total is close to useless on
+    # the run that needs one -- a 5,000-document handbook is about 85 minutes that look
+    # exactly like a hang -- so the connector counts the tree first and says so. See
+    # ``mcpify.connectors.folder._Discovery``.
     seen: list[IngestProgress] = []
     ingestor.run(folder_source.id, progress=seen.append)
-    assert [p.total for p in seen] == [None, None, None]
+    assert [p.total for p in seen] == [3, 3, 3]
+
+
+def test_total_is_unknown_for_a_connector_that_streams(ingestor, registry, monkeypatch):
+    # A connector that genuinely cannot say must not be made to invent one: a progress total
+    # that lies is read once and then distrusted for ever. Driven with a generator-based stub,
+    # because the folder connector is no longer an example of this case.
+    bodies = [b"# One\n\nFirst memo.\n", b"# Two\n\nSecond memo.\n"]
+
+    class Streaming:
+        type_name = "streaming"
+        discovery_complete = True
+
+        def validate(self, config):
+            return None
+
+        def discover(self, config):
+            for n, body in enumerate(bodies):
+                yield RawDoc(
+                    uri=f"memo:///{n}",
+                    title=f"memo {n}",
+                    payload=body,
+                    content_type="text/markdown",
+                    content_hash=hashlib.sha256(body).hexdigest(),
+                )
+
+    monkeypatch.setattr("mcpify.ingest.get_connector", lambda type_name: Streaming())
+    source = registry.add(name="streaming", type="streaming", config={})
+    seen: list[IngestProgress] = []
+    ingestor.run(source.id, progress=seen.append)
+    assert [p.total for p in seen] == [None, None]
 
 
 def test_total_is_reported_when_the_connector_knows_it(ingestor, registry):

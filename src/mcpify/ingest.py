@@ -96,6 +96,7 @@ __all__ = [
     "IngestResult",
     "Ingestor",
     "document_id",
+    "lock_path",
 ]
 
 _log = logging.getLogger(__name__)
@@ -138,6 +139,17 @@ PIPELINE_VERSION = "3"
 
 class ConcurrentIngestError(RuntimeError):
     """Another ingest holds this data directory and did not finish in time."""
+
+
+def lock_path(data_dir: Path) -> Path:
+    """Where the ingest lock for one data directory lives.
+
+    A function as well as :attr:`Ingestor.lock_path` because a caller that only wants to
+    *hold* the lock should not have to build an ``Ingestor``, which needs a ``DocumentIndex``,
+    which needs the embedding weights. ``mcpify status --reset`` holds the lock and touches
+    neither -- and must not fail for want of weights it is not going to use.
+    """
+    return data_dir / _LOCK_NAME
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,7 +222,7 @@ class Ingestor:
         Public so a caller can say where it is in an error message, and so a test can take
         it. Taking it is not part of this class's contract -- ``run`` does that itself.
         """
-        return self._registry.data_dir / _LOCK_NAME
+        return lock_path(self._registry.data_dir)
 
     @contextmanager
     def _locked(self) -> Iterator[None]:

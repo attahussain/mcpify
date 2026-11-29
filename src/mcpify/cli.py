@@ -56,7 +56,7 @@ app = typer.Typer(
     help="Turn a folder of documents into an MCP server with search and fetch.",
 )
 
-_HEADER = ("ID", "NAME", "TYPE", "STATUS", "DOCS", "CHUNKS", "LAST REFRESH")
+_HEADER = ("ID", "NAME", "TYPE", "STATUS", "DOCS", "CHUNKS", "LAST REFRESH", "PATH")
 
 #: The Hugging Face repository the embedding weights come from -- the same string CI fetches
 #: and the same quantised ONNX export the benchmark numbers were measured with.
@@ -77,6 +77,11 @@ EMBEDDING_MODEL_FILES = (
 #: Roughly what the download costs, so an operator reads the size before it starts rather
 #: than after. Almost all of it is ``model_optimized.onnx``.
 EMBEDDING_MODEL_SIZE = "about 66 MB"
+
+#: How long ``status --reset`` waits for the ingest lock. Deliberately about a second and not
+#: the five minutes an ingest waits: a reset exists to recover a source nobody is indexing,
+#: so if a run holds the lock there is nothing to recover and queueing behind it is pointless.
+_RESET_LOCK_TIMEOUT = 1.0
 
 
 def _version_callback(value: bool) -> None:
@@ -120,14 +125,45 @@ def add(
     known = connector_types()
     if source_type not in known:
         _fail(f"unknown source type {source_type!r}; known types: {', '.join(known)}")
+    if not name.strip():
+        # An empty name was accepted, and a source with no name cannot be named to
+        # ``refresh`` or ``remove`` and shows as a blank column in ``list``.
+        _fail("--name cannot be empty")
     config: dict[str, Any] = {} if path is None else {"path": str(Path(path).expanduser())}
     try:
         get_connector(source_type).validate(config)
     except ConnectorConfigError as exc:
         _fail(f"cannot add {source_type} source {name!r}: {exc}")
-    source = _registry().add(name=name, type=source_type, config=config)
+    registry = _registry()
+    _warn_about_duplicates(registry, name, config.get("path"))
+    source = registry.add(name=name, type=source_type, config=config)
     typer.echo(f"added {source.type} source {source.name!r} with id {source.id}")
-    _note(f"index it with: mcpify refresh {source.id}")
+    _note(f"index it with: mcpify refresh {source.name}")
+
+
+def _warn_about_duplicates(registry: Registry, name: str, path: object) -> None:
+    """Say so when a new source repeats an existing name or folder. Warn, never block.
+
+    Two sources over one folder are legitimate -- different names, different scopes -- and
+    ``test_add_twice_creates_two_distinct_sources`` blesses it deliberately. What is not
+    legitimate is doing it by accident, which was free and silent: the same name and the
+    same folder gave two rows that ``list`` could not tell apart, and the index then held
+    every passage twice, so ``limit 10`` returned five distinct passages. A warning plus a
+    PATH column in ``list`` is the fix; refusing would break a real use.
+    """
+    existing = registry.list()
+    if any(source.name == name for source in existing):
+        _note(
+            f"warning: a source called {name!r} already exists; refresh and remove will "
+            f"need an id to tell them apart"
+        )
+    same_path = [s for s in existing if path is not None and s.config.get("path") == path]
+    if same_path:
+        _note(
+            f"warning: {', '.join(repr(s.name) for s in same_path)} already "
+            f"{'read' if len(same_path) > 1 else 'reads'} {path}; both copies will be "
+            f"indexed and search will return every passage twice"
+        )
 
 
 @app.command("list")
@@ -148,7 +184,8 @@ def list_sources() -> None:
             source.status,
             str(source.doc_count),
             str(source.chunk_count),
-            source.last_refresh_at.isoformat() if source.last_refresh_at else "never",
+            _stamp(source),
+            _path_of(source),
         )
         for source in sources
     ]
@@ -156,9 +193,50 @@ def list_sources() -> None:
     for row in (_HEADER, *rows):
         line = "  ".join(cell.ljust(width) for cell, width in zip(row, widths, strict=True))
         typer.echo(line.rstrip())
-    errored = [s for s in sources if s.status == "error"]
-    for source in errored:
-        _note(f"{source.name}: last refresh failed: {source.last_error}")
+    for source in sources:
+        if source.status == "error":
+            _note(f"{source.name}: last refresh failed: {source.last_error}")
+        elif source.status == "ready" and source.doc_count == 0:
+            # ``ready 0 0`` is a green light over an empty index, and the commonest cause is
+            # a mistyped subfolder: the path exists, so nothing failed, and nothing is there.
+            _note(
+                f"{source.name}: indexed no documents from {_path_of(source)} -- check the "
+                f"path, and that it holds files mcpify can read"
+            )
+    if len({source.name for source in sources}) != len(sources):
+        _note("two sources share a name; refresh and remove need an id to tell them apart")
+
+
+@app.command()
+def show(
+    source: Annotated[
+        str, typer.Argument(metavar="SOURCE", help="A source id, an id prefix, or a name.")
+    ],
+) -> None:
+    """Everything the registry holds about one source, including what it reads.
+
+    ``list`` is a table and has to stay one; this is where the fields that do not fit in a
+    column go -- the config, and the whole of ``last_error`` rather than its first line.
+    """
+    found = _source(_registry(), source)
+    fields = [
+        ("id", found.id),
+        ("name", found.name),
+        ("type", found.type),
+        ("status", found.status),
+        ("documents", str(found.doc_count)),
+        ("chunks", str(found.chunk_count)),
+        ("last refresh", _stamp(found)),
+        ("path", _path_of(found) or "(none)"),
+        ("last error", found.last_error or "(none)"),
+    ]
+    width = max(len(label) for label, _value in fields)
+    for label, value in fields:
+        typer.echo(f"{label.ljust(width)}  {value}")
+
+
+def _stamp(source: Source) -> str:
+    return source.last_refresh_at.isoformat() if source.last_refresh_at else "never"
 
 
 @app.command()
@@ -258,17 +336,115 @@ def _report_skips(skipped: list[tuple[str, str]]) -> None:
 
 @app.command()
 def remove(
-    source_id: Annotated[str, typer.Argument(help="The source to forget, from 'mcpify list'.")],
+    source: Annotated[
+        str, typer.Argument(metavar="SOURCE", help="A source id, an id prefix, or a name.")
+    ],
+    yes: Annotated[
+        bool, typer.Option("--yes", "-y", help="Do not ask for confirmation.")
+    ] = False,
 ) -> None:
-    """Forget a source and delete its chunks from the index. The source itself is untouched."""
+    """Forget a source and delete its chunks from the index. The source itself is untouched.
+
+    Asks first, unless ``--yes``. It cannot be undone by anything cheaper than a full
+    re-index of the folder, and a name or an id prefix is easy to get wrong in a way a
+    32-hex id is not -- which is the cost of having made those work.
+    """
     registry = _registry()
-    source = _source(registry, source_id)
+    found = _source(registry, source)
+    if not yes and not _confirm(
+        f"remove {found.type} source {found.name!r} ({_path_of(found) or found.id}) "
+        f"and delete its {found.chunk_count} chunks?"
+    ):
+        _note("not removed")
+        raise typer.Exit(1)
     chunks = _index()
-    removed = chunks.count(source.id)
+    removed = chunks.count(found.id)
     # Chunks first: the registry row is the only thing that names them.
-    chunks.delete_source(source.id)
-    registry.remove(source.id)
-    typer.echo(f"removed {source.type} source {source.name!r} and its {removed} chunks")
+    chunks.delete_source(found.id)
+    registry.remove(found.id)
+    typer.echo(f"removed {found.type} source {found.name!r} and its {removed} chunks")
+
+
+def _confirm(question: str) -> bool:
+    """Ask, on stderr, and treat a non-interactive stdin as "no".
+
+    ``typer.confirm`` writes its prompt to stdout, which is the one place a prompt must not
+    go. A script that pipes nothing in gets "no" and a non-zero exit rather than a silent
+    deletion, so ``--yes`` is the only way to remove a source unattended.
+    """
+    if not sys.stdin.isatty():
+        _note(f"{question} (no tty; pass --yes to remove without asking)")
+        return False
+    _note(f"{question} [y/N] ")
+    try:
+        answer = input()
+    except EOFError:  # pragma: no cover - a closed stdin on an interactive terminal
+        return False
+    return answer.strip().lower() in {"y", "yes"}
+
+
+@app.command()
+def status(
+    reset: Annotated[
+        bool,
+        typer.Option(
+            "--reset", help="Clear sources left stuck at 'indexing' by an interrupted run."
+        ),
+    ] = False,
+) -> None:
+    """Say whether the index is complete, and recover a source an interrupted run wedged.
+
+    Ctrl-C during a refresh leaves a source at ``status=indexing`` permanently, with no
+    ``last_error``, and nothing else in the product ever clears it -- ``mcpify list`` shows
+    "indexing", which is exactly what a working refresh looks like. The serving process's
+    ``index_incomplete`` is a *global* flag, so one wedged source makes a client hedge every
+    answer about every source indefinitely, with nothing to say why and no way out.
+
+    ``--reset`` moves every such source to ``error`` with a reason that says to refresh it,
+    which is honest (it is partly indexed and nobody is indexing it), visible, actionable,
+    and cleared by a successful refresh.
+
+    **It takes the ingest lock first.** ``Registry.reset_stale_indexing``'s contract requires
+    it, and for a good reason: holding the lock is what makes "still indexing" mean "nobody
+    is indexing it". Without it, a reset racing a live run would mark a healthy refresh
+    interrupted. If the lock is held the command says so and changes nothing, because a run
+    in progress is the one case where there is nothing to recover.
+    """
+    registry = _registry()
+    wedged = [s for s in registry.list() if s.status == "indexing"]
+    if not reset:
+        if wedged:
+            typer.echo(f"index incomplete: {len(wedged)} source(s) indexing")
+            for source in wedged:
+                typer.echo(f"  {source.id}  {source.name}")
+            _note("if no refresh is running, clear them with: mcpify status --reset")
+        else:
+            typer.echo("index complete: no source is mid-index")
+        return
+
+    from filelock import FileLock, Timeout
+
+    from mcpify.ingest import lock_path
+
+    lock = FileLock(str(lock_path(registry.data_dir)), timeout=_RESET_LOCK_TIMEOUT)
+    try:
+        lock.acquire()
+    except Timeout:
+        _fail(
+            "a refresh is running (the ingest lock is held), so nothing is wedged; wait for "
+            "it to finish and run this again if a source is still marked indexing"
+        )
+    try:
+        reset_ids = registry.reset_stale_indexing()
+    finally:
+        lock.release()
+    if not reset_ids:
+        typer.echo("nothing to reset: no source was mid-index")
+        return
+    typer.echo(f"reset {len(reset_ids)} source(s) left mid-index")
+    for source_id in reset_ids:
+        typer.echo(f"  {source_id}")
+    _note("refresh them to finish indexing")
 
 
 @app.command("download-model")
@@ -414,11 +590,51 @@ def _index() -> DocumentIndex:
     return DocumentIndex(settings, _embedder(settings))
 
 
-def _source(registry: Registry, source_id: str) -> Source:
-    source = registry.get(source_id)
-    if source is None:
-        _fail(f"no such source: {source_id} (see 'mcpify list')")
-    return source
+def _source(registry: Registry, token: str) -> Source:
+    """The source a person meant: its id, its name, or an unambiguous prefix of its id.
+
+    Only the full 32-hex id worked before, and the error misled: ``mcpify refresh handbook``
+    answered "no such source: handbook (see 'mcpify list')" *while ``mcpify list`` was
+    showing a source called handbook*. The id is not something anybody types from memory and
+    the name is the only handle the Quickstart ever gives them.
+
+    Resolved in order -- exact id, exact name, id prefix -- so adding a name can never change
+    what an id already meant. An ambiguous token is a failure that **lists the candidates**
+    rather than guessing: picking one of two sources called "handbook" would index or delete
+    the wrong one, and either is worse than a question.
+    """
+    sources = registry.list()
+    exact = [s for s in sources if s.id == token]
+    if exact:
+        return exact[0]
+    by_name = [s for s in sources if s.name == token]
+    if len(by_name) == 1:
+        return by_name[0]
+    if len(by_name) > 1:
+        _fail(_ambiguous(f"more than one source is called {token!r}", by_name))
+    by_prefix = [s for s in sources if token and s.id.startswith(token)]
+    if len(by_prefix) == 1:
+        return by_prefix[0]
+    if len(by_prefix) > 1:
+        _fail(_ambiguous(f"{token!r} is a prefix of more than one source id", by_prefix))
+    _fail(f"no such source: {token} (see 'mcpify list')")
+    raise AssertionError("unreachable")  # pragma: no cover - _fail always raises
+
+
+def _ambiguous(problem: str, candidates: list[Source]) -> str:
+    listing = "\n".join(f"  {s.id}  {s.name}  {_path_of(s)}" for s in candidates)
+    return f"{problem}; name one of these ids:\n{listing}"
+
+
+def _path_of(source: Source) -> str:
+    """What the source reads, for a listing. Empty for a config that has no path.
+
+    The only way to learn which folder a source read was to open the SQLite file, so two
+    rows with the same name were indistinguishable -- and the index silently held every
+    passage twice, which meant ``limit 10`` returned five distinct passages.
+    """
+    path = source.config.get("path")
+    return "" if path is None else str(path)
 
 
 def _note(message: str) -> None:
@@ -478,23 +694,48 @@ def _infrastructure_message(exc: BaseException) -> str:
     return reason
 
 
-def _progress(name: str) -> Any:
-    """A progress callback, but only when a person is watching: stderr has to be a terminal.
+#: On a non-terminal, a progress line every this many documents. At roughly one document a
+#: second that is a line every half minute, which is often enough to show a long run is alive
+#: and rare enough not to fill a log.
+_PROGRESS_EVERY = 25
 
-    Through a pipe -- which is every scripted and every tested run -- the callback is ``None``
-    and the ingest reports only its summary.
+
+def _progress(name: str, *, every: int = _PROGRESS_EVERY) -> Any:
+    """A progress callback. **Always one**, and always to stderr.
+
+    It used to return ``None`` whenever stderr was not a terminal, which is every scripted
+    run, every run under a scheduler and every run whose output somebody redirected -- so a
+    5,000-document refresh, about 85 minutes at a document a second, printed one line at the
+    start and nothing again until the end. That is indistinguishable from a hang, and it is
+    also why the feature had no test coverage at all: ``CliRunner`` is never a tty either.
+
+    On a terminal, one carriage-returned line that rewrites itself per document. Elsewhere, a
+    fresh line every ``every`` documents and again on the last one, so even a short run leaves
+    a record of how many documents the walk actually found.
+
+    Never stdout, on either path: ``serve`` is not the only reason for that rule, but it is
+    the one that makes it non-negotiable.
     """
-    if not sys.stderr.isatty():
-        return None
+    if sys.stderr.isatty():
 
-    def report(progress: Any) -> None:
+        def report_tty(progress: Any) -> None:
+            total = "?" if progress.total is None else progress.total
+            typer.echo(f"\r{name}: {progress.done}/{total} documents", err=True, nl=False)
+
+        return report_tty
+
+    def report_pipe(progress: Any) -> None:
+        last = progress.total is not None and progress.done >= progress.total
+        if progress.done % every and not last:
+            return
         total = "?" if progress.total is None else progress.total
-        typer.echo(f"\r{name}: {progress.done}/{total} documents", err=True, nl=False)
+        _note(f"{name}: {progress.done}/{total} documents")
 
-    return report
+    return report_pipe
 
 
 def _clear_progress() -> None:
+    """End the rewritten line a terminal has been printing over. A no-op on a pipe."""
     if sys.stderr.isatty():
         typer.echo("", err=True)
 
