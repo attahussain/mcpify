@@ -32,6 +32,7 @@ costs several seconds, almost all of it loading ONNX and Arrow, and ``mcpify add
 
 from __future__ import annotations
 
+import sqlite3
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
@@ -172,7 +173,15 @@ def refresh(
     """Index a source: read what has changed since the last run and write it to the index.
 
     A document whose content has not changed is skipped, so refreshing an unchanged source
-    reports zero documents and costs one hash comparison per file.
+    writes nothing and costs one hash comparison per file. A document the source no longer
+    offers has its chunks removed.
+
+    **``--all`` reports every source, and one failure does not end the run.** It used to:
+    the first source that raised took the whole command with it, and stdout was completely
+    empty -- not one source reported, including the ones that had already succeeded -- which
+    is a poor return for the command the Quickstart teaches. Now each source gets its own
+    outcome line on stdout whether it worked or not, and the exit code is non-zero if any of
+    them failed.
     """
     if refresh_all and source_id is not None:
         _fail("give a source id or --all, not both")
@@ -187,12 +196,34 @@ def refresh(
     from mcpify.ingest import Ingestor
 
     ingestor = Ingestor(registry, _index())
+    failed: list[str] = []
     for source in targets:
         _note(f"refreshing {source.name!r} ({source.type})...")
-        result = ingestor.run(source.id, progress=_progress(source.name))
+        try:
+            result = ingestor.run(source.id, progress=_progress(source.name))
+        except Exception as exc:
+            _clear_progress()
+            # The same division as ``main``: an environment failure is this source's
+            # outcome and the next source still gets its turn; a defect in mcpify stops
+            # everything and keeps its traceback.
+            if not isinstance(exc, _handled_classes()):
+                raise
+            failed.append(source.name)
+            # The outcome on stdout, so a script reading ``--all`` gets one line per source
+            # either way; the reason on stderr, because the reason is an error message and
+            # those do not go in the data channel. Splitting them is the only way to satisfy
+            # both rules at once.
+            typer.echo(f"{source.name}: failed")
+            _note(f"{source.name}: {_infrastructure_message(exc)}")
+            continue
         _clear_progress()
         typer.echo(f"{source.name}: {_outcome(result)} in {source.id}")
         _report_skips(result.skipped)
+    if failed:
+        _fail(
+            f"{len(failed)} of {len(targets)} source(s) failed to refresh: "
+            f"{', '.join(failed)}"
+        )
 
 
 def _outcome(result: Any) -> str:
@@ -395,11 +426,56 @@ def _note(message: str) -> None:
     typer.echo(message, err=True)
 
 
+def _error(message: str) -> None:
+    """The one shape every failure wears: ``error: <what went wrong>``, on stderr.
+
+    Separate from :func:`_fail` because :func:`main`'s handler needs the shape without the
+    ``typer.Exit``: outside ``app()`` there is no click runner to turn that into an exit code.
+    """
+    typer.echo(f"error: {message}", err=True)
+
+
 def _fail(message: str) -> Any:
     """Report a failure and exit non-zero. Declared as returning a value so callers can
     ``return _fail(...)`` or fall through after it without a type checker losing the thread."""
-    typer.echo(f"error: {message}", err=True)
+    _error(message)
     raise typer.Exit(1)
+
+
+def _handled_classes() -> tuple[type[BaseException], ...]:
+    """The exception classes :func:`main` turns into an ``error:`` line.
+
+    All of them mean "the environment is not what mcpify needs" rather than "mcpify has a
+    bug": a path that has stopped being a directory, a registry file that is not a database,
+    a disk that is full, another ingest holding the data directory.
+
+    ``ConcurrentIngestError`` is looked up through ``sys.modules`` rather than imported,
+    because importing ``mcpify.ingest`` pulls in the chunker and the index -- several seconds
+    of ONNX and Arrow that ``mcpify list`` has no use for, which is the whole reason the
+    heavy imports in this module are inside the commands that need them. If the class has
+    not been imported, nothing can have raised it.
+    """
+    classes: list[type[BaseException]] = [ConnectorConfigError, sqlite3.Error, OSError]
+    ingest = sys.modules.get("mcpify.ingest")
+    if ingest is not None:
+        classes.append(ingest.ConcurrentIngestError)
+    return tuple(classes)
+
+
+def _infrastructure_message(exc: BaseException) -> str:
+    """What to print for a handled failure, naming the file when the file is the problem.
+
+    ``sqlite3.DatabaseError: file is not a database`` is the message a corrupt registry
+    produced, and it does not say *which* file -- which is the only thing the reader needs,
+    because the fix is to move it aside. sqlite3 never names it, so this does.
+    """
+    reason = str(exc) or type(exc).__name__
+    if isinstance(exc, sqlite3.Error):
+        try:
+            return f"cannot use the registry at {_settings().db_path}: {reason}"
+        except Exception:  # noqa: BLE001 - the original failure is the one that matters
+            return f"cannot use the registry: {reason}"
+    return reason
 
 
 def _progress(name: str) -> Any:
@@ -424,8 +500,61 @@ def _clear_progress() -> None:
 
 
 def main() -> None:
-    """The ``mcpify`` console script."""
-    app()
+    """The ``mcpify`` console script.
+
+    **Which failures are handled here, and what happens to the rest.** Every command used to
+    end an infrastructure failure in a raw Rich traceback -- a concurrent refresh, which
+    printed ``C:\\Users\\runneradmin\\.cargo`` build paths from inside LanceDB into the
+    user's terminal; a folder that had stopped existing; a registry file that was not a
+    database, reported without naming the file. ``_fail`` already produced exactly the right
+    shape and nothing routed these through it, because this function was one line.
+
+    The classes in :func:`_handled_classes` become an ``error:`` line and exit 1. They all
+    say something about the machine rather than about mcpify, and a traceback tells their
+    reader nothing they can act on.
+
+    **Everything else keeps its traceback and its exit code.** A ``TypeError``, an
+    ``AttributeError``, a failed assertion inside mcpify is a defect in this program, and
+    hiding it behind a tidy one-line message would make it harder to report and no easier to
+    live with. The two outcomes are deliberately distinguishable: one line beginning
+    ``error:`` means the environment, a traceback means a bug here. ``SystemExit`` and
+    ``KeyboardInterrupt`` are ``BaseException`` and pass straight through.
+    """
+    _configure_logging()
+    try:
+        app()
+    except Exception as exc:
+        if not isinstance(exc, _handled_classes()):
+            raise
+        _error(_infrastructure_message(exc))
+        raise SystemExit(1) from exc
+
+
+def _configure_logging() -> None:
+    """Attach the one log handler mcpify ever installs, to stderr, for the CLI process only.
+
+    The package installs a ``NullHandler`` and nothing else (see ``mcpify/__init__.py``), so
+    before this a warning from the connector went to ``logging.lastResort`` -- unprefixed,
+    unformatted, indistinguishable from the program's own output -- and there was no
+    ``basicConfig`` anywhere in ``src/``. This is the right place for it: the CLI is the
+    process that owns stderr, and a library that configured the root logger would be
+    deciding for whatever imported it.
+
+    Scoped to the ``mcpify`` logger rather than the root, so enabling it does not turn on
+    LanceDB's and fastembed's logging as well. ``WARNING`` by default, because everything an
+    operator needs to know is already printed as a message; ``MCPIFY_LOG_LEVEL`` raises or
+    lowers it for a diagnostic run.
+    """
+    import logging
+    import os
+
+    level = os.environ.get("MCPIFY_LOG_LEVEL", "WARNING").upper()
+    logger = logging.getLogger("mcpify")
+    logger.setLevel(getattr(logging, level, logging.WARNING))
+    if not any(isinstance(h, logging.StreamHandler) for h in logger.handlers):
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter("mcpify: %(levelname)s: %(message)s"))
+        logger.addHandler(handler)
 
 
 if __name__ == "__main__":

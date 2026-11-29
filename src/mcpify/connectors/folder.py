@@ -240,7 +240,7 @@ class _Walk:
             except OSError as exc:
                 # The one case that must not be read as "these documents are gone": what is
                 # in here is unknown, so the walk is no longer complete.
-                _log.warning(
+                _log.info(
                     "skipping directory that cannot be listed: %s (%s)", directory, exc
                 )
                 self.skipped.append((_uri(directory), f"directory cannot be listed: {exc}"))
@@ -310,7 +310,10 @@ class _Walk:
         return payload
 
     def _skip(self, path: Path, reason: str) -> None:
-        _log.warning("skipping %s: %s", path, reason)
+        # INFO and not WARNING: every skip is returned in :attr:`skipped` and printed by the
+        # caller, so a warning here is the same sentence twice. The log is for the run an
+        # operator is debugging, which is what ``MCPIFY_LOG_LEVEL=INFO`` is for.
+        _log.info("skipping %s: %s", path, reason)
         self.skipped.append((_uri(path), reason))
         return None
 
@@ -365,7 +368,7 @@ class _Walk:
             return False
         seen.add(real)
         if not _within_root(real, self._root):
-            _log.warning(
+            _log.info(
                 "skipping %s: it resolves outside the source folder %s", real, self._root
             )
             self.skipped.append(

@@ -410,7 +410,11 @@ class Ingestor:
         except ExtractionError as exc:
             # A bad document, not a bad run. Its hash is deliberately not recorded, so a file
             # that is repaired or replaced is picked up by the next refresh.
-            _log.warning("skipping document that could not be extracted: %s (%s)", raw.uri, exc)
+            #
+            # INFO and not WARNING: it is appended to ``skipped`` on the next line and the
+            # caller prints it, so a warning here is the same sentence twice in the same
+            # terminal. ``MCPIFY_LOG_LEVEL=INFO`` is for the run somebody is debugging.
+            _log.info("skipping document that could not be extracted: %s (%s)", raw.uri, exc)
             skipped.append((raw.uri, str(exc)))
             return None
 
