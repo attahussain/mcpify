@@ -39,7 +39,14 @@ mcpify = "mcpify.cli:main"
 # pytest-socket enforces the no-network promise (see ``addopts`` below); pyyaml is what
 # ``evals/run_retrieval.py`` reads the answer key with; ruff is the lint CI runs. None is
 # needed at runtime.
-dev = ["pytest", "pytest-socket", "pyyaml>=6.0", "ruff>=0.14"]
+# ruff is PINNED, not floated. A lint job that installs the newest ruff is a job whose
+# pass/fail depends on ruff's release schedule rather than on this tree: the rule set below
+# is "ruff's defaults", and a release that widens those defaults turns the branch red with
+# no change to the code. That is not hypothetical -- it happened on run 46384956553, where a
+# floating install reported 75 errors in rule families (UP, ISC, PLW, B, PT, I, SIM, RET)
+# that the pinned 0.14.2 does not select at all. Bump this deliberately, read the new
+# findings, and decide; do not let a transitive upgrade decide for you.
+dev = ["pytest", "pytest-socket", "pyyaml>=6.0", "ruff==0.14.2"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mcpify"]

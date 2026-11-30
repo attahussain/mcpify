@@ -54,8 +54,11 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+      # Installs the dev extra rather than naming a ruff version here, so the pin lives in
+      # exactly one place (pyproject.toml) and this job cannot drift away from what a
+      # developer runs locally. See the comment on that pin for why it is a pin.
       - name: Install ruff
-        run: python -m pip install --upgrade pip && python -m pip install "ruff>=0.14"
+        run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
       - name: Ruff
         run: python -m ruff check src tests evals
 
