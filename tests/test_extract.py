@@ -7,12 +7,15 @@ import pytest
 
 import mcpify.extract as extract_module
 from mcpify.chunker import chunk_document
-from mcpify.connectors.folder import CONTENT_TYPES
 from mcpify.extract import ExtractionError, extract
 from mcpify.models import RawDoc
 
 FIXTURES = Path(__file__).parent / "fixtures" / "extract"
 
+#: The content types these fixtures are presented with. Deliberately this module's own and
+#: not an import of ``connectors.folder.CONTENT_TYPES``: the local definition shadowed that
+#: import anyway, so the import was dead, and the two maps are held together by
+#: ``test_connector_folder.py::test_the_connector_offers_only_formats_extraction_can_read``.
 CONTENT_TYPES = {
     ".md": "text/markdown",
     ".html": "text/html",

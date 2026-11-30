@@ -112,7 +112,8 @@ def test_upsert_then_get_chunk_round_trips(index, chunk):
 
 
 def test_upsert_is_idempotent_on_chunk_id(index, chunk):
-    index.upsert_chunks([chunk]); index.upsert_chunks([chunk])
+    index.upsert_chunks([chunk])
+    index.upsert_chunks([chunk])
     assert index.count() == 1
 
 

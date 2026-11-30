@@ -68,6 +68,7 @@ and ``evals/questions.yaml`` for the answer key, which was written from the docu
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import re
 import sys
@@ -1185,6 +1186,154 @@ def to_text(report: BenchmarkReport) -> str:
     return "\n".join(lines) + "\n"
 
 
+#: Where ``--runs`` writes what it measured, and what the README's table is checkable
+#: against. Committed, because a table nobody can reproduce is a table nobody can audit.
+RESULTS = HERE / "results.json"
+
+
+def repeated(
+    runs: int,
+    corpus_dir: Path,
+    questions_path: Path,
+    *,
+    no_answer_path: Path | None = None,
+    model_path: Path | None = None,
+) -> list[BenchmarkReport]:
+    """Run the whole benchmark ``runs`` times and return every report.
+
+    A fresh index per run, deliberately. What moves between runs is which chunks LanceDB puts
+    inside the candidate cut when BM25 scores tie, and that is settled once per index build --
+    so re-scoring one index repeatedly would measure nothing at all.
+    """
+    return [
+        run_benchmark(
+            corpus_dir, questions_path, no_answer_path=no_answer_path, model_path=model_path
+        )
+        for _ in range(runs)
+    ]
+
+
+def summarise(reports: Sequence[BenchmarkReport]) -> dict:
+    """Median, lowest and highest of every metric over ``reports``, as plain data.
+
+    **Why a median and a range, and never a single number.** Three runs at one commit, on one
+    machine, with nothing changed between them, gave hybrid top-1 0.826, 0.826 and 0.837 and
+    top-3 0.953, 0.942 and 0.953. The cause is the one ``_stable`` describes: LanceDB's order
+    among tied BM25 scores varies per index build, which changes which chunks fall inside the
+    candidate cut, and rank-based fusion reads that difference. One question out of 86 is
+    0.0116, which is the size of every wobble above.
+
+    So a single run's figure is not a measurement of the ranking, and quoting one as if it
+    were is the inaccuracy this exists to fix. What *is* stable is the comparison between two
+    rankings inside one run, where both see the same index -- see :func:`paired_comparison`.
+    """
+    if not reports:
+        raise ValueError("nothing to summarise")
+    methods: dict[str, dict[str, dict[str, float]]] = {}
+    for name in METHODS:
+        methods[name] = {}
+        for metric in ("top1", "top3", "mrr", "ndcg"):
+            values = sorted(getattr(report.overall[name], metric) for report in reports)
+            methods[name][metric] = {
+                "median": values[len(values) // 2],
+                "min": values[0],
+                "max": values[-1],
+            }
+    first = reports[0]
+    return {
+        "runs": len(reports),
+        "questions": first.questions,
+        "documents": first.documents,
+        "chunks": first.chunks,
+        "k": K,
+        "methods": methods,
+        "injection_survival_rate_max": max(r.injection_survival_rate for r in reports),
+        "injection_chunks_retrieved_min": min(r.injection_chunks_retrieved for r in reports),
+        "injection_unfiltered_rate_min": min(r.injection_unfiltered_rate for r in reports),
+        "floor_false_fires_max": max(
+            len(r.floor.false_fires) if r.floor is not None else 0 for r in reports
+        ),
+        "paired": paired_comparison(reports),
+        "note": (
+            "Each run is an independent index build. A single run's figure moves by about one "
+            "question out of %d (%.4f), because LanceDB's order among tied BM25 scores varies "
+            "per build and rank-based fusion reads that difference -- so every metric here is "
+            "a median over %d runs with the observed range beside it. The regression signal "
+            "is the paired, within-run comparison, not any absolute value."
+            % (first.questions, 1 / first.questions, len(reports))
+        ),
+    }
+
+
+def paired_comparison(reports: Sequence[BenchmarkReport]) -> dict:
+    """Whether hybrid beat BM25 **in the same run**, per run, on top-3 and on nDCG.
+
+    This is the claim worth testing. Within one run both rankings see one index, so their
+    difference is a property of the rankings; across runs an absolute value is partly a
+    property of that build's tie order. ``all_runs_hybrid_beats_bm25`` is therefore a
+    regression signal and ``hybrid.top3.median`` is not.
+
+    Top-1 is deliberately left out. The margin there is 0.012 -- one question -- which is the
+    same size as the run-to-run wobble, so a within-run comparison on top-1 can legitimately
+    come out either way and would make this a coin toss rather than a signal.
+    """
+    per_run = [
+        {
+            "hybrid_top3": report.overall["hybrid"].top3,
+            "bm25_top3": report.overall["bm25"].top3,
+            "hybrid_ndcg": report.overall["hybrid"].ndcg,
+            "bm25_ndcg": report.overall["bm25"].ndcg,
+            "hybrid_wins": (
+                report.overall["hybrid"].top3 > report.overall["bm25"].top3
+                and report.overall["hybrid"].ndcg > report.overall["bm25"].ndcg
+            ),
+        }
+        for report in reports
+    ]
+    return {
+        "per_run": per_run,
+        "all_runs_hybrid_beats_bm25": all(run["hybrid_wins"] for run in per_run),
+    }
+
+
+def ranges_markdown(summary: dict) -> str:
+    """The table the README quotes: a median and a range per metric, with N stated."""
+    runs = summary["runs"]
+    lines = [
+        f"### Over {runs} runs",
+        "",
+        f"Median, with the lowest and highest of {runs} independent runs in brackets.",
+        "",
+        "| Method | top-1 | top-3 | MRR@%d | nDCG@%d |" % (K, K),
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for name in METHODS:
+        cells = []
+        for metric in ("top1", "top3", "mrr", "ndcg"):
+            band = summary["methods"][name][metric]
+            if band["min"] == band["max"]:
+                cells.append(f"{band['median']:.3f}")
+            else:
+                cells.append(f"{band['median']:.3f} ({band['min']:.3f}-{band['max']:.3f})")
+        lines.append(f"| {METHOD_LABELS[name]} | " + " | ".join(cells) + " |")
+    lines.append("")
+    lines.append(summary["note"])
+    lines.append("")
+    paired = summary["paired"]
+    verdict = "yes" if paired["all_runs_hybrid_beats_bm25"] else "**NO**"
+    lines.append(
+        f"Hybrid beat BM25 on both top-3 and nDCG within the same run, in every one of "
+        f"{runs} runs: {verdict}."
+    )
+    lines.append("")
+    for n, run in enumerate(paired["per_run"], start=1):
+        lines.append(
+            "- run %d: top-3 %.3f vs %.3f, nDCG %.3f vs %.3f"
+            % (n, run["hybrid_top3"], run["bm25_top3"], run["hybrid_ndcg"], run["bm25_ndcg"])
+        )
+    return "\n".join(lines) + "\n"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Measure mcpify's retrieval quality offline.")
     parser.add_argument("--corpus", type=Path, default=CORPUS)
@@ -1203,9 +1352,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         "MCPIFY_EMBEDDING_MODEL_PATH, then ~/.mcpify/models/embedding.",
     )
     parser.add_argument("--markdown", action="store_true", help="Print a Markdown table.")
+    parser.add_argument(
+        "--runs",
+        type=int,
+        default=1,
+        help="Run the whole benchmark this many times and report the median and the range "
+        "instead of one run's figures. A single run is not reproducible to better than about "
+        "one question; use 3 or more for anything quotable.",
+    )
+    parser.add_argument(
+        "--save",
+        type=Path,
+        nargs="?",
+        const=RESULTS,
+        default=None,
+        help=f"Write the summary as JSON (default {RESULTS.name}). This is the file the "
+        f"README's table is checkable against.",
+    )
     args = parser.parse_args(argv)
+    if args.runs < 1:
+        sys.stderr.write("error: --runs must be at least 1\n")
+        return 2
     try:
-        report = run_benchmark(
+        reports = repeated(
+            args.runs,
             args.corpus,
             args.questions,
             no_answer_path=args.no_answer_queries,
@@ -1222,7 +1392,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             "MCPIFY_EMBEDDING_MODEL_PATH.\n"
         )
         return 2
-    sys.stdout.write(to_markdown(report) if args.markdown else to_text(report))
+    summary = summarise(reports)
+    if args.save is not None:
+        args.save.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        sys.stderr.write(f"wrote {args.save}\n")
+    # The last run's own report, because the slices, the spotlight and the findings are about
+    # one measurement and averaging them would make them unreadable. The range table is what
+    # carries the headline numbers, and it is printed whenever there is more than one run.
+    sys.stdout.write(to_markdown(reports[-1]) if args.markdown else to_text(reports[-1]))
+    if args.runs > 1:
+        sys.stdout.write("\n" + ranges_markdown(summary))
     return 0
 
 

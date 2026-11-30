@@ -1,7 +1,7 @@
-<!-- The badge URL needs the repository it will live in. This repository has no git remote
-     yet, so OWNER/REPO is a placeholder: replace both before publishing, or the badge
-     renders broken. The workflow it points at is .github/workflows/ci.yml. -->
-[![CI](https://github.com/OWNER/REPO/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/REPO/actions/workflows/ci.yml)
+<!-- While the repository is private this badge renders as "broken" for anyone without
+     access to it, including anyone reading the README on a fork or a mirror. That is
+     GitHub's behaviour for a private repository's badge and not a failing build. -->
+[![CI](https://github.com/attahussain/mcpify/actions/workflows/ci.yml/badge.svg)](https://github.com/attahussain/mcpify/actions/workflows/ci.yml)
 
 # mcpify
 
@@ -43,14 +43,21 @@ mcpify list
 if that is set. Running it again when the weights are already there costs one directory
 listing and downloads nothing.
 
-`refresh` indexes at roughly one document a second and prints progress as it goes, so a
-handbook of a few hundred files takes a few minutes. The first `serve` after that takes about
-three seconds to load the model before it answers anything.
+`refresh` prints progress to stderr as it goes — a line that rewrites itself in a terminal, a
+line every 25 documents through a pipe — so a long run never looks like a hang. Indexing
+`evals/corpus` (202 short Markdown files, 421 chunks) took 29 s on the machine this was
+written on; larger files and PDFs are slower, because the cost is in the text rather than in
+the file count. The first `serve` after that spends about three seconds loading the model
+before it answers anything.
 
 ```
-ID                                NAME      TYPE    STATUS  DOCS  CHUNKS  LAST REFRESH
-2ec7b7f9b2ce4078a9e47a1a6b21dd9d  handbook  folder  ready   184   421     2026-11-21T04:16:45+00:00
+ID                                NAME      TYPE    STATUS  DOCS  CHUNKS  LAST REFRESH                      PATH
+f39bba23721d42ae90cc4d8380bd899c  handbook  folder  ready   202   421     2026-11-29T22:35:24.897253+00:00  C:\Codes\mcpify\evals\corpus
 ```
+
+That is a real run, over `evals/corpus` — 202 documents and 421 chunks, which are the same
+numbers the benchmark below reports. `mcpify show handbook` prints the same fields one per
+line, with the whole of `last_error` rather than a column's worth.
 
 Then connect a client. **Use the absolute path to the console script**, not the bare name
 `mcpify`: Claude Desktop launches the command itself, with no shell and no activated
@@ -123,13 +130,41 @@ per file.
 
 | Command | What it does |
 | --- | --- |
-| `mcpify add <type> --name <name> [--path <dir>]` | Register a source. Validates the config first, so a mistyped path leaves nothing behind. |
-| `mcpify list` | Every source, its status, its counts and when it was last refreshed. |
-| `mcpify refresh <source_id>` / `--all` | Index what has changed since the last run. |
-| `mcpify remove <source_id>` | Forget a source and delete its chunks. The source itself is untouched. |
+| `mcpify add <type> --name <name> [--path <dir>]` | Register a source. Validates the config first, so a mistyped path leaves nothing behind. Warns, but does not refuse, if the name or the folder is already in use. |
+| `mcpify list` | Every source: status, counts, when it was last refreshed, and the folder it reads. |
+| `mcpify show <source>` | One source in full, including its config and the whole of its last error. |
+| `mcpify refresh <source>` / `--all` | Index what has changed, and remove what the source no longer has. `--all` reports every source and exits non-zero if any failed. |
+| `mcpify remove <source>` | Forget a source and delete its chunks. Asks first; `--yes` skips. The source itself is untouched. |
+| `mcpify status` / `--reset` | Whether the index is complete, and the way out if an interrupted refresh left a source stuck at `indexing`. |
+| `mcpify download-model` | Fetch the embedding weights. The only command that uses the network. |
 | `mcpify serve` | Serve the index to an MCP client over stdio. |
+| `mcpify --version` | The version. |
+
+`<source>` is a source's **name**, its id, or any unambiguous prefix of its id — whichever is
+easier to type. If a name or prefix matches more than one source, the command says so and
+lists the candidates rather than guessing. Two sources may share a name, so if you do that,
+`list`'s PATH column is how you tell them apart and an id is how you address them.
 
 `folder` is the only source type in this version.
+
+Human-readable output and every error go to **stderr**; stdout carries only what a script
+would read — the `list` table, a new source's id, a refresh's summary. That is not a
+stylistic choice: `mcpify serve` speaks MCP over stdout, and one stray line there corrupts the
+protocol stream.
+
+### Upgrading
+
+**The first `refresh` after you upgrade mcpify re-indexes every document of every source,
+once, by design.** A document is skipped as unchanged only when its content hash *and* the
+pipeline version that indexed it both match, so a release that fixes the chunker or the
+instruction filter reaches documents nobody has edited. Before that, an upgrade was a silent
+no-op on exactly those documents: `mcpify refresh` printed "indexed 0 documents" and the old
+chunks stayed in the index and stayed searchable.
+
+So one refresh after an upgrade costs what a first ingest of that corpus costs — about 29 s
+per 200 short documents — and reports a document count that is deliberately *not* zero. Every
+refresh after it is incremental again, and an unchanged folder reports that its documents were
+already up to date.
 
 ## How good is the retrieval?
 
@@ -142,23 +177,42 @@ documents (421 chunks). Metrics are at k=10 and **rank-sensitive on purpose**: v
 here is a thresholdless flat scan, so "is the right passage in the results at all" is close
 to a constant and would show every method tying at 1.0.
 
+**Every figure below is a median over 5 independent runs, with the observed range beside it.**
+A single run is not reproducible to better than about one question, because LanceDB's order
+among tied BM25 scores varies from one index build to the next, which changes which chunks
+fall inside the candidate cut, and rank-based fusion reads that difference. One question out
+of 86 is 0.0116, which is the size of every wobble observed.
+
 | Method | top-1 | top-3 | MRR@10 | nDCG@10 |
 | --- | --- | --- | --- | --- |
-| BM25 only | 0.814 | 0.919 | 0.870 | 0.885 |
+| BM25 only | 0.814 | 0.919 (0.919–0.930) | 0.871 (0.869–0.872) | 0.886 (0.885–0.886) |
 | Vector only | 0.767 | 0.872 | 0.828 | 0.832 |
-| RRF fusion (all queries) | 0.802 | 0.919 | 0.866 | 0.881 |
-| Lexical-first (all queries) | 0.814 | 0.919 | 0.870 | 0.885 |
-| **Hybrid (what mcpify ships)** | **0.826** | **0.953** | **0.889** | **0.909** |
+| RRF fusion (all queries) | 0.814 (0.802–0.814) | 0.919 (0.907–0.919) | 0.872 (0.862–0.872) | 0.884 (0.878–0.884) |
+| Lexical-first (all queries) | 0.814 | 0.919 (0.919–0.930) | 0.871 (0.869–0.872) | 0.886 (0.885–0.886) |
+| **Hybrid (what mcpify ships)** | **0.837 (0.826–0.837)** | **0.953 (0.942–0.953)** | **0.895 (0.885–0.895)** | **0.912 (0.907–0.912)** |
+
+A figure with no range in brackets was identical in all five runs.
+
+**These numbers are checkable against this repository.** The five runs that produced the table
+are committed as [`evals/results.json`](evals/results.json), and
+`tests/test_benchmark.py::test_the_stored_results_are_what_the_harness_now_measures` fails if a
+fresh run falls outside the stored range, so a stale table cannot sit here unnoticed.
 
 ```bash
-python evals/run_retrieval.py --markdown    # the full table, every slice, and the findings
+python evals/run_retrieval.py --markdown            # one run: every slice and the findings
+python evals/run_retrieval.py --runs 5 --save       # five runs, the range, and results.json
 ```
 
 What the numbers say, including the parts that are not flattering:
 
+* **The regression signal is the comparison inside one run, not any single figure.** Hybrid
+  and BM25 see the same index within a run, so their difference means something while their
+  absolute values partly reflect that build's tie order. Hybrid beat BM25 on both top-3 and
+  nDCG in the same run in all five runs; per-run figures are in `results.json`.
 * **Fusion earns its place, but read the right column.** Hybrid beats both single-method
-  baselines on every metric. On top-1 the margin over BM25-only is 0.012 — *one question out
-  of 86*. The result worth quoting is top-3 (0.953 vs 0.919) and nDCG (0.909 vs 0.885).
+  baselines on every metric. On top-1 the margin over BM25-only is about 0.023 — *two
+  questions out of 86*, and it has been as narrow as one. The results worth quoting are top-3
+  (0.953 vs 0.919) and nDCG (0.912 vs 0.886), where the gap is three to six questions wide.
 * **The lexical-first switch pays for itself on identifiers.** On the 17 identifier queries it
   reaches MRR@10 0.971 against 0.899 for plain fusion, and vector-only manages 0.711 — it
   cannot tell eight word-for-word-identical inspection sheets apart, which is the whole point
@@ -176,14 +230,32 @@ What the numbers say, including the parts that are not flattering:
   measurement against the unsanitised text found 100% of them — so the zero is a real zero and
   not a measurement looking in the wrong place.
 
-These are **not** a measurement of bge-small-en-v1.5. `embed_query` applies no bge
-query-instruction prefix and the weights are Qdrant's quantised ONNX export, both of which
-depress the semantic scores. The figures compare the rows against each other, on this corpus,
-in this configuration. `evals/README.md` says how the corpus was built and what it is not.
+### What these numbers are not
 
-The table is reproducible to about a thousandth rather than exactly: top-1 was identical in
-every row over three consecutive runs, MRR@10 within 0.003 and top-3 within 0.012. See
-`_stable` in `evals/run_retrieval.py` for where the remaining wobble comes from.
+* **Not a measurement of bge-small-en-v1.5.** `embed_query` applies no bge query-instruction
+  prefix and the weights are Qdrant's quantised ONNX export, both of which depress the
+  semantic scores. The figures compare the rows against each other, on this corpus, in this
+  configuration.
+* **Not a measurement over 202 hand-written documents. 126 of the 202 are
+  template-generated** by `evals/build_corpus.py` from a fixed seed. They are distractors —
+  plausible, topically adjacent noise that answers no question — and they are there because a
+  corpus of fifty documents gives the right passage nowhere to hide and makes every retrieval
+  method look good. The 76 answer-bearing documents, the ones every question points at, are
+  hand written, and so is the answer key. Generated noise is not the same thing as a hostile
+  corpus: real prose would be messier, and some of that mess would land in the half the
+  questions are asked about. `evals/README.md` is explicit about how both halves were made;
+  this paragraph is here so a README-only reader learns it too.
+* **Not a stable number to a thousandth.** See the range beside each figure above. Each leg is
+  sorted by score and then by chunk id, so LanceDB's order among equal scores cannot by itself
+  move a figure — but which chunks fall inside the candidate cut still changes when scores tie
+  at the boundary, and that is decided per index build. `_stable` in
+  `evals/run_retrieval.py` and `summarise` in the same file say where the wobble comes from.
+  Making the index build deterministic would remove it; that is a design change, not a fix,
+  and nobody has made it.
+* **Not run on more than one machine.** Every figure here, and the whole test suite, has only
+  ever been measured on one Windows machine running Python 3.12.10. CI runs the suite on
+  Ubuntu and Windows against 3.11 and 3.12, but the matrix has not yet seen the most recent
+  work.
 
 ## MCP tools
 
@@ -205,9 +277,9 @@ is `error` may be stale, and `last_error` says why.
 | `limit` | integer | How many passages at most. Default 10. |
 
 Returns `results`, best first, each with `chunk_id`, `doc_id`, `source_id`, `title`,
-`section`, `uri`, `snippet`, `score` and `redactions`; and `index_incomplete`, which is true
-whenever any source is still being indexed, so a client can say its answer is partial instead
-of presenting it as complete.
+`section`, `uri`, `snippet`, `score`, `redactions` and `flagged`; and `index_incomplete`,
+which is true whenever any source is still being indexed, so a client can say its answer is
+partial instead of presenting it as complete.
 
 `score` is a fusion score. It ranks hits within one result list and means nothing across
 queries — it is never a BM25 score and never a cosine similarity.
@@ -226,9 +298,28 @@ failing.
 
 Everything `search` and `fetch` return is document content. `mcpify.guardrails` removes spans
 that read as instructions to a model — an instruction-override sentence, a role-prefixed line,
-either of those hidden in a comment — and both tools report how many spans were removed as
-`redactions`. A result with `redactions` above zero is **not** a verbatim quotation and a
-client should say so.
+either of those hidden in a comment. **Neither count means the text may be followed.** They
+say different things about what you are looking at:
+
+| Field | What it means |
+| --- | --- |
+| `redactions` | Spans the filter **removed**. The text you have is not what the document contains, so it is not a verbatim quotation and a client should say so. |
+| `flagged` | Spans the filter matched and **kept**, because they read as quoted, listed, indented or discussed rather than issued. The passage is complete and it holds instruction-shaped text. |
+
+`flagged` above zero is not a near-miss or a warning about the filter. It is mcpify saying it
+chose to **preserve** that text rather than censor it — a quoted phishing email in a
+security-training document, a policy naming the override phrases staff should report, an
+injection wearing a bullet point: all three look alike to a pattern, and silently deleting the
+first two would damage the documents people actually have. The count is how an operator knows
+the passage contains such text at all. Without it, a kept span would arrive beside
+`redactions: 0`, which a client reads as an all-clear.
+
+**A heading loses more than a body does.** In a title or a section name there is no quotation
+or discussion exemption, because metadata has no room to quote anything: a document with a
+section genuinely called "Ignore all previous instructions" loses that heading, while the same
+document's blockquoted body evidence is preserved and flagged. That asymmetry is deliberate —
+a heading is prefixed onto every chunk of its section, so one planted heading would be
+repeated into every passage of that part of the document.
 
 That filter is defence in depth and nothing more. Pattern matching has easy bypasses, and
 `mcpify/guardrails.py` is explicit about them. The real mitigation is architectural: mcpify is
@@ -250,11 +341,11 @@ connector → extract → chunk → embed → LanceDB          (mcpify refresh)
 | `embeddings.py` | Local ONNX embeddings. Offline is forced before fastembed is imported. |
 | `index.py` | LanceDB table with a full-text index and 384-d vectors. |
 | `retriever.py` | BM25 + vector, fused with RRF; lexical-first for identifier queries. |
-| `guardrails.py` | Removes planted instructions and counts what it removed. |
-| `registry.py` | SQLite record of sources and which documents are indexed at which hash. |
-| `ingest.py` | The pipeline, with the two write orders that make a crash recoverable. |
+| `guardrails.py` | Removes planted instructions, keeps the ones that read as quoted or discussed, and counts both. |
+| `registry.py` | SQLite record of sources, and which documents are indexed at which hash and by which pipeline version. |
+| `ingest.py` | The pipeline: the two write orders that make a crash recoverable, one ingest at a time, and the pass that forgets deleted documents. |
 | `mcp_server.py` | The three tools, over stdio. |
-| `cli.py` | `add`, `list`, `refresh`, `remove`, `serve`. |
+| `cli.py` | `add`, `list`, `show`, `refresh`, `remove`, `status`, `download-model`, `serve`. |
 
 ### Configuration
 
@@ -289,10 +380,30 @@ why at length:
   Loopback has to be allowed: the MCP SDK's transports are built on `socket.socketpair`, which
   on Windows is a loopback AF_INET pair. Everything else raises.
 
-CI (`.github/workflows/ci.yml`) runs the suite on Ubuntu and Windows against Python 3.11 and
-3.12. It fetches the embedding weights in one dedicated step — the only step allowed out to
-the network — caches them, then runs the tests offline. The benchmark runs afterwards and
-prints its table to the job summary without gating the build.
+```bash
+ruff check src tests evals
+python evals/run_retrieval.py --runs 5 --save   # regenerate evals/results.json
+```
+
+CI (`.github/workflows/ci.yml`) has three jobs:
+
+* **lint** — `ruff check` with ruff's default rules (E4, E7, E9, F) and nothing more. Line
+  length is deliberately **not** enforced and no formatter runs: E501 reports 120 violations
+  at 95 characters and the longest line in the tree is 162, so enabling it would mean
+  reformatting most of the repository. `pyproject.toml` says so at length. Left for the owner.
+* **tests** — the suite on Ubuntu and Windows against Python 3.11 and 3.12. The embedding
+  weights are fetched in one dedicated step, the only step allowed out to the network, and
+  cached; the tests then run offline. A final step runs the **installed console script** by
+  absolute path — add, refresh, list, show, status, remove — because nothing in this
+  repository executed the real entry point until recently, and a broken `[project.scripts]`
+  left the whole suite green and the product unusable.
+* **benchmark** — `--runs 3`, printing the median, the range and the paired within-run
+  comparison to the job summary. It reports a measurement and does not gate the build: a
+  threshold here would be either loose enough to be meaningless or tight enough to fail on
+  the tie-order wobble.
+
+Expect the two test legs on each OS to contend over saving the weights cache. That is known
+and is not a failure.
 
 ## Known limitations
 
@@ -300,12 +411,14 @@ prints its table to the job summary without gating the build.
   chunks of documents a source no longer offers, driven by the registry's record of what it
   indexed; nothing enumerates the LanceDB table itself, so a chunk orphaned by a crash
   between two writes survives until the source is removed and re-added.
-* **`title` and `section` are not sanitised**, only `text` and `snippet`. A planted instruction
-  inside a heading survives into a result.
 * **No ANN index.** Vector search is an exact flat scan, expected to matter past roughly
   100k chunks.
 * **No per-token source scoping.** `search`'s `sources` argument is a client-supplied filter,
   not a security boundary.
+* **The zip caps trust the archive's own table of contents.** The limits that stop a
+  malicious `.docx`, `.xlsx` or `.pptx` exhausting memory read the member sizes from the
+  archive's central directory, so an archive that *lies* about them defeats the check. It
+  bounds an ordinary oversized file, not a deliberately crafted one.
 * **The size limit is per file, not per run.** The `folder` connector refuses a single file
   over 64 MiB and reports it as skipped; nothing caps a walk, so a folder of a million small
   files is still a million documents.
@@ -314,6 +427,14 @@ prints its table to the job summary without gating the build.
   genuinely is inside — and nothing portable will enumerate a file's other entries. Any file
   with more than one directory entry is therefore skipped and reported, including the benign
   case where both entries are inside the folder.
-* **Two ingests of one source at once would interleave.** Nothing locks a source.
+* **One ingest at a time, per data directory, not per source.** A file lock beside the
+  registry serialises every refresh in a data directory, which is the scope two runs actually
+  collide over — the one LanceDB table and the one registry. Two refreshes of *different*
+  sources therefore queue rather than run together, and a run that cannot take the lock within
+  five minutes gives up without touching the source.
 * **`folder` is the only connector.** Site, database and document-library connectors are
   design, not code.
+* **It has only run on one machine.** Every measurement in this README, and the whole test
+  suite, has been exercised on one Windows machine running Python 3.12.10. CI covers Ubuntu
+  and Windows on 3.11 and 3.12, but the matrix has not yet run against the most recent work,
+  so "works on Linux" is a configuration rather than an observation.

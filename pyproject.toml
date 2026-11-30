@@ -37,11 +37,29 @@ mcpify = "mcpify.cli:main"
 
 [project.optional-dependencies]
 # pytest-socket enforces the no-network promise (see ``addopts`` below); pyyaml is what
-# ``evals/run_retrieval.py`` reads the answer key with. Neither is needed at runtime.
-dev = ["pytest", "pytest-socket", "pyyaml>=6.0"]
+# ``evals/run_retrieval.py`` reads the answer key with; ruff is the lint CI runs. None is
+# needed at runtime.
+dev = ["pytest", "pytest-socket", "pyyaml>=6.0", "ruff>=0.14"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mcpify"]
+
+# Ruff's default rule set (E4, E7, E9, F) and nothing more, deliberately.
+#
+# Measured on this tree before adding it: the defaults found two real problems -- a dead
+# import in tests/test_extract.py shadowed by a local definition of the same name, and two
+# statements on one line in tests/test_index.py -- both fixed in the commit that added this,
+# both one line. So the lint step is green without reformatting anything.
+#
+# E501 (line length) is **not** enabled, and `ruff format` is **not** run in CI. At 95
+# characters E501 reports 120 violations and at 100 it reports 35, and the longest line in
+# the tree is 162. Enabling either would mean reformatting most of the repository, which is a
+# decision for the owner and not something a fix wave should do on its own initiative. The
+# line length below is recorded so that anyone who does run `ruff format` gets the width this
+# code was written at; it is not enforced.
+[tool.ruff]
+line-length = 95
+extend-exclude = [".venv", "evals/corpus", "tests/fixtures"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

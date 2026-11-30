@@ -1,0 +1,164 @@
+{
+  "runs": 5,
+  "questions": 86,
+  "documents": 202,
+  "chunks": 421,
+  "k": 10,
+  "methods": {
+    "bm25": {
+      "top1": {
+        "median": 0.813953488372093,
+        "min": 0.813953488372093,
+        "max": 0.813953488372093
+      },
+      "top3": {
+        "median": 0.9186046511627907,
+        "min": 0.9186046511627907,
+        "max": 0.9302325581395349
+      },
+      "mrr": {
+        "median": 0.8705426356589147,
+        "min": 0.8690891472868216,
+        "max": 0.8715116279069766
+      },
+      "ndcg": {
+        "median": 0.8857414352263768,
+        "min": 0.8849200198896869,
+        "max": 0.8862356849218436
+      }
+    },
+    "vector": {
+      "top1": {
+        "median": 0.7674418604651163,
+        "min": 0.7674418604651163,
+        "max": 0.7674418604651163
+      },
+      "top3": {
+        "median": 0.872093023255814,
+        "min": 0.872093023255814,
+        "max": 0.872093023255814
+      },
+      "mrr": {
+        "median": 0.8280361757105943,
+        "min": 0.8280361757105943,
+        "max": 0.8280361757105943
+      },
+      "ndcg": {
+        "median": 0.8319578430254958,
+        "min": 0.8319578430254958,
+        "max": 0.8319578430254958
+      }
+    },
+    "fused": {
+      "top1": {
+        "median": 0.813953488372093,
+        "min": 0.8023255813953488,
+        "max": 0.813953488372093
+      },
+      "top3": {
+        "median": 0.9186046511627907,
+        "min": 0.9069767441860465,
+        "max": 0.9186046511627907
+      },
+      "mrr": {
+        "median": 0.8718023255813953,
+        "min": 0.8623385012919896,
+        "max": 0.8718023255813953
+      },
+      "ndcg": {
+        "median": 0.8839630537922712,
+        "min": 0.8779720748232793,
+        "max": 0.8839630537922712
+      }
+    },
+    "lexical_first": {
+      "top1": {
+        "median": 0.813953488372093,
+        "min": 0.813953488372093,
+        "max": 0.813953488372093
+      },
+      "top3": {
+        "median": 0.9186046511627907,
+        "min": 0.9186046511627907,
+        "max": 0.9302325581395349
+      },
+      "mrr": {
+        "median": 0.8705426356589147,
+        "min": 0.8690891472868216,
+        "max": 0.8715116279069766
+      },
+      "ndcg": {
+        "median": 0.8857414352263768,
+        "min": 0.8849200198896869,
+        "max": 0.8862356849218436
+      }
+    },
+    "hybrid": {
+      "top1": {
+        "median": 0.8372093023255814,
+        "min": 0.8255813953488372,
+        "max": 0.8372093023255814
+      },
+      "top3": {
+        "median": 0.9534883720930233,
+        "min": 0.9418604651162791,
+        "max": 0.9534883720930233
+      },
+      "mrr": {
+        "median": 0.8947674418604652,
+        "min": 0.8854651162790699,
+        "max": 0.8947674418604652
+      },
+      "ndcg": {
+        "median": 0.9115274259517041,
+        "min": 0.9071559203703534,
+        "max": 0.9115274259517041
+      }
+    }
+  },
+  "injection_survival_rate_max": 0.0,
+  "injection_chunks_retrieved_min": 25,
+  "injection_unfiltered_rate_min": 1.0,
+  "floor_false_fires_max": 0,
+  "paired": {
+    "per_run": [
+      {
+        "hybrid_top3": 0.9534883720930233,
+        "bm25_top3": 0.9186046511627907,
+        "hybrid_ndcg": 0.9079626166914398,
+        "bm25_ndcg": 0.8849200198896869,
+        "hybrid_wins": true
+      },
+      {
+        "hybrid_top3": 0.9534883720930233,
+        "bm25_top3": 0.9302325581395349,
+        "hybrid_ndcg": 0.9115274259517041,
+        "bm25_ndcg": 0.8862356849218436,
+        "hybrid_wins": true
+      },
+      {
+        "hybrid_top3": 0.9534883720930233,
+        "bm25_top3": 0.9186046511627907,
+        "hybrid_ndcg": 0.9115274259517041,
+        "bm25_ndcg": 0.8857414352263768,
+        "hybrid_wins": true
+      },
+      {
+        "hybrid_top3": 0.9418604651162791,
+        "bm25_top3": 0.9186046511627907,
+        "hybrid_ndcg": 0.9071559203703534,
+        "bm25_ndcg": 0.8850474151684221,
+        "hybrid_wins": true
+      },
+      {
+        "hybrid_top3": 0.9534883720930233,
+        "bm25_top3": 0.9186046511627907,
+        "hybrid_ndcg": 0.9115274259517041,
+        "bm25_ndcg": 0.8857414352263768,
+        "hybrid_wins": true
+      }
+    ],
+    "all_runs_hybrid_beats_bm25": true
+  },
+  "note": "Each run is an independent index build. A single run's figure moves by about one question out of 86 (0.0116), because LanceDB's order among tied BM25 scores varies per build and rank-based fusion reads that difference -- so every metric here is a median over 5 runs with the observed range beside it. The regression signal is the paired, within-run comparison, not any absolute value."
+}

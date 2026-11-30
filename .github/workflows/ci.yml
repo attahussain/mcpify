@@ -29,7 +29,8 @@ permissions:
 #    and nothing else happening; that step is the only one in the workflow that is allowed
 #    out. The tests then run with HF_HUB_OFFLINE=1 and with pytest-socket blocking every
 #    address but loopback (see `addopts` in pyproject.toml for why loopback has to be
-#    allowed). A cache miss costs one download of roughly 30 MB; a cache hit costs nothing.
+#    allowed). A cache miss costs one download of roughly 66 MB (measured: the snapshot is
+#    67,178,463 bytes, almost all of it model_optimized.onnx); a cache hit costs nothing.
 
 env:
   # The repository the ONNX weights come from, and the directory tests/conftest.py looks in.
@@ -37,6 +38,27 @@ env:
   EMBEDDING_REPO: Qdrant/bge-small-en-v1.5-onnx-Q
 
 jobs:
+  # Ruff's default rules only (E4, E7, E9, F) -- see the long note in pyproject.toml. Those
+  # defaults are green on this tree, having found exactly two real problems when they were
+  # first run, both one-line fixes. Line length is deliberately not enforced and no formatter
+  # runs here: E501 would report 120 violations at 95 characters, and reformatting most of the
+  # repository is the owner's decision, not a fix wave's.
+  #
+  # Its own job rather than a step in `test`, because it needs no embedding weights and
+  # finishes in seconds, so a lint failure does not wait behind four matrix legs.
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install ruff
+        run: python -m pip install --upgrade pip && python -m pip install "ruff>=0.14"
+      - name: Ruff
+        run: python -m ruff check src tests evals
+
   test:
     name: tests (${{ matrix.os }}, python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
@@ -47,9 +69,9 @@ jobs:
         python: ["3.11", "3.12"]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
           cache: pip
@@ -64,7 +86,7 @@ jobs:
       # 30 MB of nothing.
       - name: Restore embedding weights
         id: weights
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.cache/huggingface/hub
           key: hf-${{ runner.os }}-${{ env.EMBEDDING_REPO }}
@@ -109,6 +131,49 @@ jobs:
           TRANSFORMERS_OFFLINE: "1"
         run: python -m pytest -q
 
+      # tests/test_console_script.py already resolves the installed script and runs it, so
+      # the suite above covers this on both operating systems. This step is the
+      # belt-and-braces version: it invokes the script by absolute path with none of pytest's
+      # import machinery in the way, so a packaging change that broke `[project.scripts]`
+      # cannot reach a green build through some interaction with it.
+      #
+      # Why it earns a step of its own: Claude Desktop resolves `command` against the system
+      # PATH, with no shell and no activated virtualenv, and reports a command it cannot
+      # resolve as "disconnected" and nothing else. Nothing in this repository executed the
+      # installed entry point before wave 3, so a broken one left the suite green and the
+      # product unusable.
+      - name: Console script
+        shell: bash
+        env:
+          HF_HUB_OFFLINE: "1"
+          TRANSFORMERS_OFFLINE: "1"
+          MCPIFY_DATA_DIR: ${{ runner.temp }}/mcpify-console
+        run: |
+          set -euo pipefail
+          script="$(python - <<'PY'
+          import pathlib, sys, sysconfig
+          scripts = pathlib.Path(sysconfig.get_path("scripts"))
+          for name in ("mcpify.exe", "mcpify"):
+              if (scripts / name).is_file():
+                  print(scripts / name)
+                  break
+          else:
+              sys.exit(f"no mcpify console script in {scripts}")
+          PY
+          )"
+          echo "resolved: $script"
+          "$script" --version
+          "$script" --help > /dev/null
+          mkdir -p "$RUNNER_TEMP/handbook"
+          printf '# Heat policy\n\nWork stops above thirty-eight degrees.\n' \
+            > "$RUNNER_TEMP/handbook/heat.md"
+          "$script" add folder --name handbook --path "$RUNNER_TEMP/handbook"
+          "$script" refresh handbook
+          "$script" list
+          "$script" show handbook
+          "$script" status
+          "$script" remove handbook --yes
+
   benchmark:
     name: retrieval benchmark
     runs-on: ubuntu-latest
@@ -119,9 +184,9 @@ jobs:
     continue-on-error: true
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -132,7 +197,7 @@ jobs:
 
       - name: Restore embedding weights
         id: weights
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.cache/huggingface/hub
           key: hf-${{ runner.os }}-${{ env.EMBEDDING_REPO }}
@@ -162,9 +227,20 @@ jobs:
           print(f"MCPIFY_EMBEDDING_MODEL_PATH={found[0]}")
           PY
 
+      # Three runs, not one. A single run's retrieval figures move by about one question out
+      # of 86 because LanceDB's order among tied BM25 scores varies per index build, so one
+      # run printed into a job summary invites exactly the comparison it cannot support.
+      # `--runs 3` prints the median and the observed range, and the paired within-run
+      # comparison underneath it, which is the part that is actually a signal.
+      #
+      # `--save` writes to a path outside the checkout on purpose: evals/results.json is a
+      # committed artifact produced deliberately with `--runs 5`, and a CI job must not
+      # appear to refresh it.
       - name: Run benchmark
         shell: bash
         env:
           HF_HUB_OFFLINE: "1"
           TRANSFORMERS_OFFLINE: "1"
-        run: python evals/run_retrieval.py --markdown | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          python evals/run_retrieval.py --markdown --runs 3 \
+            --save "$RUNNER_TEMP/results.json" | tee -a "$GITHUB_STEP_SUMMARY"

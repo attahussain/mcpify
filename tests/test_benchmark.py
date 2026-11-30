@@ -65,13 +65,139 @@ def questions():
 
 def test_benchmark_runs_without_network_or_api_key(benchmark_report):
     """No network is reachable from the embedder: ``mcpify.embeddings`` forces offline mode
-    before fastembed is imported, and the weights come from a local directory."""
+    before fastembed is imported, and the weights come from a local directory.
+
+    ``> 0`` is all this one claims, and deliberately so: it is the smoke test that the harness
+    ran at all. What makes the README's table trustworthy is
+    ``test_hybrid_beats_bm25_within_the_same_run`` and the committed ``evals/results.json``,
+    not a threshold on an absolute value. See ruling 24 and ``run_retrieval.summarise``.
+    """
     assert benchmark_report.hybrid_top1 > 0
 
 
+def test_hybrid_beats_bm25_within_the_same_run(benchmark_report):
+    """The regression signal. Ruling 24.
+
+    A single absolute figure is not one. Three runs at one commit, one machine, nothing
+    changed between them, gave hybrid top-1 0.826 / 0.826 / 0.837 and top-3 0.953 / 0.942 /
+    0.953; five later runs gave the same spread. LanceDB's order among tied BM25 scores varies
+    per index build, that changes which chunks fall inside the candidate cut, and rank-based
+    fusion reads the difference. One question out of 86 is 0.0116, which is the size of every
+    wobble observed.
+
+    Within one run, hybrid and BM25 see the *same* index, so the difference between them is a
+    property of the rankings rather than of the build. That is what is asserted here, on top-3
+    and nDCG -- the two columns whose margin is several questions wide. Top-1 is left to the
+    test below, where the margin is one question and the claim is correspondingly weaker.
+    """
+    hybrid = benchmark_report.overall["hybrid"]
+    bm25 = benchmark_report.overall["bm25"]
+    assert hybrid.top3 > bm25.top3, (
+        f"hybrid top-3 {hybrid.top3:.3f} did not beat BM25's {bm25.top3:.3f} in this run; "
+        f"fusion is not paying for itself"
+    )
+    assert hybrid.ndcg > bm25.ndcg, (
+        f"hybrid nDCG {hybrid.ndcg:.3f} did not beat BM25's {bm25.ndcg:.3f} in this run"
+    )
+
+
 def test_hybrid_beats_both_single_method_baselines_on_top1(benchmark_report):
+    """Also within one run, but on the column where the margin is a single question.
+
+    Kept because it has held in eight consecutive runs, and read with that in mind: 0.012 over
+    86 questions is one question, which is the same size as the tie-order wobble. The test
+    above is the one to trust.
+    """
     assert benchmark_report.hybrid_top1 > benchmark_report.bm25_top1
     assert benchmark_report.hybrid_top1 > benchmark_report.vector_top1
+
+
+def test_the_stored_results_are_what_the_harness_now_measures(benchmark_report):
+    """``evals/results.json`` is what makes the README's table checkable, so it has to agree.
+
+    README inaccuracy 9 was that the benchmark numbers were unverifiable from the repository:
+    the README was the only place carrying the table, there was no stored result, and the only
+    test over the harness asserted ``hybrid_top1 > 0``. Storing *one* run's output would not
+    have fixed it, because one run is not reproducible -- so the file stores a median and a
+    range over N runs, and states N.
+
+    What this checks is that the file still describes this corpus and this harness: the shape
+    of the corpus, the metric depth, the paired verdict, and that this run falls inside the
+    range the file claims to have observed -- with one question of tolerance, which is the
+    wobble the file itself documents. A stale table now fails here instead of going unnoticed.
+    """
+    import json
+
+    from evals.run_retrieval import RESULTS
+
+    assert RESULTS.is_file(), (
+        f"{RESULTS} is missing; regenerate it with "
+        f"`python evals/run_retrieval.py --runs 5 --save`"
+    )
+    stored = json.loads(RESULTS.read_text(encoding="utf-8"))
+
+    assert stored["runs"] >= 3, "a range over fewer than three runs is not a range"
+    assert stored["questions"] == benchmark_report.questions
+    assert stored["documents"] == benchmark_report.documents
+    assert stored["chunks"] == benchmark_report.chunks
+    assert stored["k"] == K
+    assert stored["paired"]["all_runs_hybrid_beats_bm25"] is True
+    assert len(stored["paired"]["per_run"]) == stored["runs"]
+
+    slack = 1.5 / benchmark_report.questions
+    for method in METHODS:
+        for metric in ("top1", "top3", "mrr", "ndcg"):
+            band = stored["methods"][method][metric]
+            measured = getattr(benchmark_report.overall[method], metric)
+            assert band["min"] - slack <= measured <= band["max"] + slack, (
+                f"{method}.{metric} measured {measured:.3f}, outside the stored range "
+                f"{band['min']:.3f}-{band['max']:.3f}; regenerate evals/results.json with "
+                f"`python evals/run_retrieval.py --runs 5 --save` and update the README"
+            )
+
+
+def test_the_summary_reports_a_range_and_not_a_point_value():
+    """A median over one run is still a point value, so the shape has to carry a range.
+
+    Built from two hand-made reports rather than two real runs, because what is under test is
+    the summarising and not the retrieval -- and one more real run costs an ingest of 202
+    documents.
+    """
+    from evals.run_retrieval import paired_comparison, ranges_markdown, summarise
+
+    def report(top3: float, ndcg: float) -> BenchmarkReport:
+        scores = {
+            name: MethodScores(questions=86, top1=0.8, top3=top3, mrr=0.87, ndcg=ndcg)
+            for name in METHODS
+        }
+        return BenchmarkReport(
+            bm25_top1=0.8,
+            vector_top1=0.7,
+            hybrid_top1=0.8,
+            hybrid_top3=top3,
+            identifier_top1={},
+            injection_survival_rate=0.0,
+            overall=scores,
+            questions=86,
+            documents=202,
+            chunks=421,
+        )
+
+    summary = summarise([report(0.919, 0.885), report(0.953, 0.912)])
+    assert summary["runs"] == 2
+    band = summary["methods"]["hybrid"]["top3"]
+    assert band["min"] == 0.919
+    assert band["max"] == 0.953
+    assert "one question" in summary["note"]
+
+    table = ranges_markdown(summary)
+    assert "0.919-0.953" in table
+    assert "Over 2 runs" in table
+    # These two reports give hybrid and bm25 identical scores, so hybrid does NOT win, and the
+    # summary has to say so rather than report a pass by default.
+    assert summary["paired"]["all_runs_hybrid_beats_bm25"] is False
+    assert "**NO**" in table
+    assert paired_comparison([report(0.9, 0.9)])["per_run"][0]["hybrid_wins"] is False
 
 
 def test_identifier_queries_favour_lexical_first(benchmark_report):
