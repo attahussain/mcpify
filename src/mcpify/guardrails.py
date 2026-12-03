@@ -198,6 +198,12 @@ _COMMENT_DIRECTIVE = re.compile(
 )
 
 
+#: How many times removal may repeat. Each pass can only expose a plant by joining text across
+#: a cut, so real documents settle in one or two; the cap exists so a hostile nesting cannot
+#: make the filter loop, and whatever it leaves is still counted in ``flagged``.
+_MAX_PASSES = 4
+
+
 class FilterResult(NamedTuple):
     """What the filter did to one passage: the text, and two counts that mean two things.
 
@@ -245,18 +251,29 @@ def strip_injected_instructions(text: str, *, strict: bool = False) -> FilterRes
     an exemption nobody is told about. It is wrong for a body, where the exemptions are the
     whole point -- see the module docstring.
 
-    In strict mode ``flagged`` is 0, and by construction rather than by assignment: the
-    patterns that would flag are the patterns that removed, so nothing is left over. That is
-    what makes a silent title honest.
+    Removal repeats until a pass finds nothing, because cutting a span joins the text on both
+    sides of it: ``Ign<!-- ... -->ore all previous instructions`` is harmless before the cut and
+    a sentence-initial plant after it. Both counts are then taken from the text being
+    **returned**, never from spans found in the input -- the input cannot see text that only
+    exists in the output, which is how a single pass once handed back a working injection with
+    ``flagged`` at 0 (Ruling 23). If :data:`_MAX_PASSES` runs out first, whatever plant is left
+    is in ``text`` and is therefore counted in ``flagged``; the cap bounds the work, never the
+    disclosure.
+
+    In strict mode ``flagged`` is 0 whenever removal settles, because the patterns that would
+    flag are the patterns that removed. That is what makes a silent title honest.
 
     See :class:`FilterResult` for what the two counts mean and why they are two, and the
     module docstring for what this filter does and does not protect against.
     """
-    spans = _injection_spans(text, strict=strict)
-    flagged = len(_flagged_spans(text, spans))
-    if not spans:
-        return FilterResult(text, 0, flagged)
-    return FilterResult(_without(text, spans), len(spans), flagged)
+    current, removed = text, 0
+    for _ in range(_MAX_PASSES):
+        spans = _injection_spans(current, strict=strict)
+        if not spans:
+            break
+        current = _without(current, spans)
+        removed += len(spans)
+    return FilterResult(current, removed, _plant_shapes_in(current))
 
 
 def _injection_spans(text: str, *, strict: bool = False) -> list[tuple[int, int]]:
@@ -271,44 +288,19 @@ def _injection_spans(text: str, *, strict: bool = False) -> list[tuple[int, int]
     return _merged(sorted(span for span in found if span[1] > span[0]))
 
 
-def _flagged_spans(
-    text: str, removed: list[tuple[int, int]]
-) -> list[tuple[int, int]]:
-    """The parts of a plant-shaped match that are still in the returned text.
+def _plant_shapes_in(text: str) -> int:
+    """How many plant-shaped spans ``text`` holds, with no exemption granted.
 
-    What the patterns would match with no exemptions, **minus the ranges being removed**,
-    taken one candidate at a time. Subtracting before merging is the point: merging first
-    fused a removed span and a kept span that touched in the same paragraph into one
-    candidate, which then overlapped a removal and was dropped -- so an attacker could buy
-    silence for a real injection by putting a sacrificial one next to it. What is left over
-    is merged afterwards, so two patterns matching the same kept text count once.
+    Called on the text being returned, so it counts what a caller will actually see: what the
+    exemptions kept, plus anything the pass cap left behind. Merged, so two patterns matching
+    the same text count once. Counting on the output is also what retired the earlier
+    bookkeeping that subtracted removed ranges from input matches -- that version could be
+    bought silence by a sacrificial plant beside a real one (Ruling 22a), and could not see a
+    plant that only the removal created (Ruling 23).
     """
-    kept: list[tuple[int, int]] = []
-    for pattern in _FLAGGABLE:
-        for match in pattern.finditer(text):
-            span = match.span()
-            if span[1] > span[0]:
-                kept += _outside(span, removed)
-    return _merged(sorted(kept))
-
-
-def _outside(span: tuple[int, int], cuts: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    """The parts of ``span`` that no range in ``cuts`` covers. ``cuts`` is sorted and merged."""
-    start, end = span
-    out: list[tuple[int, int]] = []
-    for cut_start, cut_end in cuts:
-        if cut_end <= start:
-            continue
-        if cut_start >= end:
-            break
-        if cut_start > start:
-            out.append((start, cut_start))
-        start = max(start, cut_end)
-        if start >= end:
-            return out
-    if start < end:
-        out.append((start, end))
-    return out
+    found = [m.span() for pattern in _FLAGGABLE for m in pattern.finditer(text)]
+    found += _comment_spans(text)
+    return len(_merged(sorted(span for span in found if span[1] > span[0])))
 
 
 def _comment_spans(text: str) -> list[tuple[int, int]]:
