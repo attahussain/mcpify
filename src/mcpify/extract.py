@@ -16,9 +16,18 @@ file. Only ``_pdf`` escaped, because it already joined its pages with a blank li
 characters. :data:`MAX_UNPACKED_BYTES` and :data:`MAX_EXPANSION_RATIO` are both checked, each
 catching what the other does not: the ratio catches a small file that unpacks out of all
 proportion, the absolute size catches a large one that simply holds too much. Both are read
-from the zip's central directory, which is cheap and is what a well-formed archive declares --
-a hostile archive that *lies* about its member sizes is not caught by this, and catching that
-would need a bounded read of every member. Stated rather than implied, because the gap is real.
+from the zip's central directory, which is cheap and is what a well-formed archive declares.
+
+A hostile archive that *lies* about its member sizes passes both caps, and is still stopped --
+by CPython's ``zipfile``, not by anything here. It reads a member only as far as the declared
+size and then checks the CRC, so an understated member stops inflating early and fails the
+check; :func:`extract` reports that as an :class:`ExtractionError`. Measured: a 289:1 bomb
+declaring itself 5000 bytes was refused in 0.3 s with memory flat (Ruling 25). So the caps are
+not the last line; they are the cheap first one, refusing an honest bomb before any inflate.
+A bounded read of every member would only duplicate the standard library. What it would buy
+instead is independence from it, and that is what
+``test_a_zip_that_lies_about_its_size_is_refused_by_the_crc_not_by_our_caps`` is for: if a
+dependency bump removed the protection, the test fails rather than the bomb quietly working.
 """
 
 from __future__ import annotations

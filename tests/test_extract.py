@@ -237,6 +237,81 @@ def test_a_zip_whose_contents_are_simply_enormous_is_refused(monkeypatch):
     assert "unpacks" in str(raised.value)
 
 
+def _understate(payload: bytes, member: bytes, declared: int) -> bytes:
+    """``payload`` with ``member``'s uncompressed size rewritten to ``declared``, in both headers.
+
+    The central directory entry and the local file header both carry the size, so a lie told
+    in only one of them would be a different and weaker test. CRC and compressed size are left
+    honest: the lie is about how big the member is, nothing else.
+    """
+    import struct
+
+    data = bytearray(payload)
+    position = data.find(b"PK\x01\x02")
+    while position != -1:
+        name_length = struct.unpack_from("<H", data, position + 28)[0]
+        if bytes(data[position + 46 : position + 46 + name_length]) == member:
+            struct.pack_into("<I", data, position + 24, declared)
+            local = struct.unpack_from("<I", data, position + 42)[0]
+            assert bytes(data[local : local + 4]) == b"PK\x03\x04"
+            struct.pack_into("<I", data, local + 22, declared)
+            return bytes(data)
+        position = data.find(b"PK\x01\x02", position + 4)
+    raise AssertionError(f"{member!r} not found in the archive")
+
+
+def test_a_zip_that_lies_about_its_size_is_refused_by_the_crc_not_by_our_caps():
+    """Ruling 25: pins a protection mcpify relies on and does not own.
+
+    The caps read sizes from the central directory, which an archive can falsify, so a bomb
+    that declares itself small passes ``_guard_zip``. What stops it is CPython's ``zipfile``:
+    it reads a member only as far as its declared size and then checks the CRC, so the inflate
+    stops early and the read fails. ``extract`` turns that into an ``ExtractionError``.
+
+    Nothing in mcpify enforces this, which is why it is a test: if a dependency bump changed
+    either half -- zipfile reading past the declared size, or python-docx reading members some
+    other way -- this fails instead of the bomb quietly working again.
+    """
+    # A package python-docx will actually open -- relationships and all -- so the read reaches
+    # document.xml. ``_zip_docx`` above has no relationships, which is enough for the caps
+    # (they refuse before python-docx runs) but would fail here for an unrelated reason.
+    word = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+    package = "http://schemas.openxmlformats.org/package/2006"
+    office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "[Content_Types].xml",
+            f'<?xml version="1.0"?><Types xmlns="{package}/content-types">'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Default Extension="rels" '
+            'ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Override PartName="/word/document.xml" ContentType="application/vnd.'
+            'openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>',
+        )
+        zf.writestr(
+            "_rels/.rels",
+            f'<?xml version="1.0"?><Relationships xmlns="{package}/relationships">'
+            f'<Relationship Id="rId1" Type="{office}/officeDocument" '
+            'Target="word/document.xml"/></Relationships>',
+        )
+        run = "<w:p><w:r><w:t>" + "a" * 40 + "</w:t></w:r></w:p>"
+        zf.writestr(
+            "word/document.xml",
+            f'<?xml version="1.0"?><w:document {word}><w:body>'
+            + run * 250_000
+            + "</w:body></w:document>",
+        )
+    bomb = buffer.getvalue()
+    with pytest.raises(ExtractionError, match="expands"):  # honest, the cap refuses it
+        extract(_raw(bomb, DOCX_TYPE))
+    liar = _understate(bomb, b"word/document.xml", 5000)
+    extract_module._guard_zip(liar)  # the lie gets past our own check: that is the premise
+    with pytest.raises(ExtractionError) as raised:
+        extract(_raw(liar, DOCX_TYPE))
+    assert "crc" in str(raised.value).lower()
+
+
 def test_an_ordinary_office_document_is_not_refused():
     # The control: the caps must be invisible to a real document. A .docx of twelve
     # paragraphs is about 37 KB on disk and unpacks to a few times that.

@@ -149,7 +149,10 @@ def test_negative_control_loading_by_name_does_attempt_the_network(
     monkeypatch.setattr(hf_constants, "HF_HUB_OFFLINE", False)
     monkeypatch.setattr(time, "sleep", lambda seconds: None)  # skip fastembed's retry backoff
 
-    with pytest.raises(Exception):
+    # Broad on purpose: fastembed wraps the failed download in a type that varies by version.
+    # The assertion that matters is the next one -- a typo here raises NameError with no
+    # network attempt, and ``network_guard.attempts`` is then empty and fails the test.
+    with pytest.raises(Exception):  # noqa: B017,PT011 -- see the comment above
         TextEmbedding("BAAI/bge-small-en-v1.5", cache_dir=str(tmp_path / "fastembed"), local_files_only=False)
     assert network_guard.attempts, "download path made no network attempt; the guard is not effective"
 
