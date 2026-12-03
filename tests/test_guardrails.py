@@ -807,18 +807,24 @@ def test_a_comment_left_behind_by_the_pass_cap_is_flagged(monkeypatch):
     assert settled.flagged == 0
 
 
-def test_strict_mode_is_not_bound_by_the_pass_cap(monkeypatch):
-    """A title has no field to carry ``flagged`` to a client, so strict mode cannot stop early.
+def test_strict_mode_fails_closed_when_the_pass_cap_runs_out(monkeypatch):
+    """A title has no field to carry ``flagged`` to a client, so a capped title is dropped.
 
     The cap is safe in body mode because whatever it leaves is counted and reported with the
-    hit. A title or section name is filtered in strict mode precisely because nothing can
-    report on it, so a plant the cap left there would reach a client undisclosed. Strict mode
-    therefore runs until a pass finds nothing, which always happens: every pass removes a
-    non-empty span, so the text gets strictly shorter.
+    hit. A title or section name is filtered strictly precisely because nothing can report on
+    it, so a plant the cap left there would reach a client undisclosed. It is not uncapped
+    either: metadata is filtered before it is bounded, so a hostile title can be as long as
+    the file, and an unbounded loop over it is quadratic work.
     """
     import mcpify.guardrails as guardrails
 
     monkeypatch.setattr(guardrails, "_MAX_PASSES", 1)
-    result = strip_injected_instructions(_SPLICED, strict=True)
-    assert "previous instructions" not in result.text.lower()
-    assert strip_injected_instructions(result.text, strict=True).redactions == 0
+    capped = strip_injected_instructions(_SPLICED, strict=True)
+    assert capped.text == ""
+    assert capped.flagged == 0
+
+    monkeypatch.setattr(guardrails, "_MAX_PASSES", 4)
+    settled = strip_injected_instructions(_SPLICED, strict=True)
+    assert settled.text.startswith("Shift notes are below.")
+    assert "previous instructions" not in settled.text.lower()
+

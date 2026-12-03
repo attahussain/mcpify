@@ -67,7 +67,6 @@ nor is an unterminated ``<!--`` (see the pattern for why).
 
 from __future__ import annotations
 
-import itertools
 import re
 from typing import NamedTuple
 
@@ -261,24 +260,30 @@ def strip_injected_instructions(text: str, *, strict: bool = False) -> FilterRes
     is in ``text`` and is therefore counted in ``flagged``; the cap bounds the work, never the
     disclosure.
 
-    The cap applies to body mode only, where ``flagged`` travels with the hit. Strict mode is
-    for text that cannot carry a count, so it has no cap and always settles -- every pass cuts
-    a non-empty span, so the text gets strictly shorter. ``flagged`` is therefore always 0 in
-    strict mode, because the patterns that would flag are the patterns that removed. That is
-    what makes a silent title honest.
+    In strict mode the cap **fails closed**: if removal has not settled when it runs out, the
+    whole value is returned empty. Strict mode is for text that cannot carry a count to a
+    client -- a title, a section name -- so a plant left there would go out unreported, and the
+    value is metadata, so dropping it costs a reader nothing the passage does not still say.
+    The cap stays because that text is filtered before it is bounded, so a hostile title can be
+    as long as the file. ``flagged`` is therefore always 0 in strict mode, because the patterns
+    that would flag are the patterns that removed. That is what makes a silent title honest.
 
     See :class:`FilterResult` for what the two counts mean and why they are two, and the
     module docstring for what this filter does and does not protect against.
     """
     current, removed = text, 0
-    # Strict mode has no cap: its text cannot carry a count to a client, so stopping early
-    # would hide what was left. It always ends -- every pass cuts a non-empty span.
-    for _ in itertools.count() if strict else range(_MAX_PASSES):
+    for _ in range(_MAX_PASSES):
         spans = _injection_spans(current, strict=strict)
         if not spans:
             break
         current = _without(current, spans)
         removed += len(spans)
+    else:
+        # The cap ran out. In body mode whatever is left is counted below and travels with the
+        # hit. Strict text cannot carry a count to a client, so it fails closed instead: the
+        # whole field goes rather than a plant going out unreported.
+        if strict and _injection_spans(current, strict=True):
+            current = ""
     return FilterResult(current, removed, _plant_shapes_in(current))
 
 
