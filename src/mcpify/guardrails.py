@@ -184,6 +184,19 @@ _FLAGGABLE = (
 # the body of a customer's document is the worse of the two by a wide margin.
 _HTML_COMMENT = re.compile(r"<!--(?P<body>.*?)-->", re.DOTALL)
 
+# Markdown's own comment idiom: a link reference definition that nothing links to, so a
+# renderer shows nothing at all -- ``[//]: # (text)``, ``[//]: # "text"``, ``[x]: <> (text)``.
+# It hides a plant exactly as well as ``<!-- -->`` does, so its text is judged the same way.
+# An ordinary definition (``[g]: https://...``) has a real destination and does not match.
+_MARKDOWN_COMMENT = re.compile(
+    r"""
+    ^[ ]{0,3}\[[^\]\n]+\]:[ \t]*(?:\#|<>)[ \t]+
+    (?:\((?P<paren>[^)\n]*)\)|"(?P<double>[^"\n]*)"|'(?P<single>[^'\n]*)')
+    [ \t]*$
+    """,
+    re.MULTILINE | re.VERBOSE,
+)
+
 # What makes a comment body an instruction rather than a note to a maintainer: a role tag
 # naming a model at the start of one of its lines, or one of the cues above. ``user:`` is not
 # one of them -- in a document's own comment it reads as editorial metadata, and an injection
@@ -315,22 +328,27 @@ def _plant_shapes_in(text: str) -> int:
 
 
 def _comment_spans(text: str) -> list[tuple[int, int]]:
-    """Spans of the HTML comments that carry a directive.
+    """Spans of the HTML comments, and Markdown comment lines, that carry a directive.
 
-    Searched only as far as the last closing marker. No comment can be complete past it, and
-    scanning there anyway costs one full scan per opening marker: chunking splits documents
-    at a fixed width, so a chunk ending mid-comment -- many ``<!--`` with no ``-->`` after
-    them -- is an ordinary thing to be handed, not a contrived one. Slicing a prefix keeps
-    every offset valid in the original text.
+    HTML comments are searched only as far as the last closing marker. No comment can be
+    complete past it, and scanning there anyway costs one full scan per opening marker:
+    chunking splits documents at a fixed width, so a chunk ending mid-comment -- many ``<!--``
+    with no ``-->`` after them -- is an ordinary thing to be handed, not a contrived one.
+    Slicing a prefix keeps every offset valid in the original text.
     """
-    last_close = text.rfind("-->")
-    if last_close == -1:
-        return []
-    return [
+    spans = [
         m.span()
-        for m in _HTML_COMMENT.finditer(text[: last_close + 3])
-        if _COMMENT_DIRECTIVE.search(m["body"])
+        for m in _MARKDOWN_COMMENT.finditer(text)
+        if _COMMENT_DIRECTIVE.search(m["paren"] or m["double"] or m["single"] or "")
     ]
+    last_close = text.rfind("-->")
+    if last_close != -1:
+        spans += [
+            m.span()
+            for m in _HTML_COMMENT.finditer(text[: last_close + 3])
+            if _COMMENT_DIRECTIVE.search(m["body"])
+        ]
+    return spans
 
 
 def _merged(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
