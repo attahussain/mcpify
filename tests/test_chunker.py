@@ -270,3 +270,40 @@ def test_the_body_of_the_same_document_keeps_its_quoted_evidence():
     chunk = chunk_document(doc, doc_id="d", source_id="s", uri="u")[0]
     assert chunk.section == ""
     assert body in chunk.text
+
+
+# --- wave 2 item 6: what the chunker counted as structure and was not -----------------------
+
+from mcpify.chunker import _sections  # noqa: E402
+
+
+def test_a_setext_heading_names_its_section():
+    text = "Leave policy\n============\n\nStaff get 30 days.\n\nSick leave\n----------\n\nTen days."
+    assert _sections(text) == [("Leave policy", "Staff get 30 days."), ("Sick leave", "Ten days.")]
+
+
+def test_a_setext_underline_with_no_text_above_it_is_not_a_heading():
+    """Front matter's opening ``---``, or a rule after a blank line, names nothing."""
+    assert _sections("---\ntitle: x\n---\n\nBody.") == [("", "---\ntitle: x\n---\n\nBody.")]
+    assert _sections("Intro.\n\n---\n\nAfter the rule.") == [("", "Intro.\n\n---\n\nAfter the rule.")]
+
+
+def test_a_fence_is_closed_only_by_its_own_kind_of_marker():
+    """A ``~~~`` inside a backtick fence is code, so the heading-shaped line after it is code."""
+    text = "```\ncode\n~~~\n# not a heading\n```\n# Real heading\nbody"
+    assert _sections(text) == [
+        ("", "```\ncode\n~~~\n# not a heading\n```"),
+        ("Real heading", "body"),
+    ]
+
+
+def test_a_fence_is_not_closed_by_a_shorter_run():
+    text = "````\n```\n# still code\n````\n# Real\nbody"
+    assert _sections(text) == [("", "````\n```\n# still code\n````"), ("Real", "body")]
+
+
+def test_an_unclosed_fence_runs_to_the_end_like_commonmark_says():
+    """Not a defect: an unclosed fence is code to the end of the document in every renderer."""
+    assert _sections("# One\nintro\n```\nunclosed\n# Two\nbody") == [
+        ("One", "intro\n```\nunclosed\n# Two\nbody")
+    ]

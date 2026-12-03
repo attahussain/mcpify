@@ -46,6 +46,10 @@ from mcpify.models import Chunk, ExtractedDoc
 _log = logging.getLogger(__name__)
 
 _HEADING = re.compile(r"^#{1,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
+# A setext underline: a line of only ``=`` or only ``-`` under a one-line paragraph.
+_SETEXT = re.compile(r"^[ ]{0,3}(?:=+|-+)[ \t]*$")
+# A fence opener: three or more backticks or tildes, indented at most three spaces.
+_FENCE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})")
 _PARAGRAPH_BREAK = re.compile(r"\n[ \t]*\n")
 
 #: A title and a section each get at most ``max_chars // _METADATA_SHARE`` characters, which
@@ -101,10 +105,21 @@ def _bounded(value: str, limit: int) -> str:
 
 
 def _sections(text: str) -> list[tuple[str, str]]:
-    """Split text into (section, body) pairs; empty bodies are dropped."""
+    """Split text into (section, body) pairs; empty bodies are dropped.
+
+    Two kinds of heading start a section: ATX (``# Title``) and setext (``Title`` underlined
+    with ``===`` or ``---``). A setext underline only counts under a single-line paragraph --
+    a line with a blank line or the start of the text above it -- which keeps YAML front
+    matter's closing ``---`` and a thematic break after a blank line from naming anything.
+
+    Nothing inside a code fence is a heading. A fence closes only on a run of its **own**
+    marker at least as long as the one that opened it, as CommonMark says: a ``~~~`` inside a
+    backtick fence is code, and so is a heading-shaped line after it. An unclosed fence runs to
+    the end of the text, which is also what every renderer does.
+    """
     out: list[tuple[str, str]] = []
     section, lines = "", []
-    in_fence = False
+    fence = ""  # the opening marker run while inside a fence, else ""
 
     def flush() -> None:
         body = "\n".join(lines).strip()
@@ -112,14 +127,30 @@ def _sections(text: str) -> list[tuple[str, str]]:
             out.append((section, body))
 
     for line in text.splitlines():
-        if line.strip().startswith(("```", "~~~")):
-            in_fence = not in_fence
+        if fence:
+            lines.append(line)
+            run = line.strip()
+            if run and set(run) == {fence[0]} and len(run) >= len(fence):
+                fence = ""
+            continue
+        opener = _FENCE.match(line)
+        if opener:
+            fence = opener.group(1)
             lines.append(line)
             continue
-        m = None if in_fence else _HEADING.match(line)
+        m = _HEADING.match(line)
         if m:
             flush()
             section, lines = m.group(1).strip(), []
+        elif (
+            _SETEXT.match(line)
+            and lines
+            and lines[-1].strip()
+            and (len(lines) == 1 or not lines[-2].strip())
+        ):
+            heading = lines.pop().strip()
+            flush()
+            section, lines = heading, []
         else:
             lines.append(line)
     flush()

@@ -1070,3 +1070,17 @@ def test_a_document_recorded_before_versioning_is_re_indexed_once(
     assert ingestor.run(folder_source.id).documents == 3
     # ... and the hashes really were right, so it is the version that caused the re-index.
     assert ingestor.run(folder_source.id).documents == 0
+
+
+def test_a_document_with_no_text_is_skipped_not_counted_as_indexed(ingestor, registry, tmp_path):
+    """A scanned PDF with no text layer is the real case: nothing in it can ever be searched.
+
+    Counting it as indexed told the operator "indexed 2 documents" when one of them held
+    nothing a search could return.
+    """
+    folder = _write(tmp_path / "scans", a_heat__md=HEAT, b_blank__md="   \n\n\t\n")
+    source = registry.add(name="scans", type="folder", config={"path": str(folder)})
+    result = ingestor.run(source.id)
+    assert result.documents == 1
+    assert [uri.rsplit("/", 1)[-1] for uri, _ in result.skipped] == ["b_blank.md"]
+    assert "no text" in result.skipped[0][1]

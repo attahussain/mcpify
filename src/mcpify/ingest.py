@@ -134,7 +134,11 @@ _LOCK_TIMEOUT = 300.0
 #: rather than kept. The same bytes therefore produce a different chunk text, which is
 #: exactly the condition stated above. This bump was missed when strict mode shipped, which
 #: is evidence that the rule needs restating at the call site and not only here.
-PIPELINE_VERSION = "3"
+#:
+#: ``"4"`` recognises setext headings, closes a code fence only on its own marker, and runs
+#: title filtering to a fixed point (Ruling 23). Each makes some unchanged files chunk
+#: differently, so each needs existing indexes to re-chunk.
+PIPELINE_VERSION = "4"
 
 
 class ConcurrentIngestError(RuntimeError):
@@ -434,6 +438,16 @@ class Ingestor:
         new = chunk_document(
             _titled(extracted, raw), doc_id=doc_id, source_id=source_id, uri=raw.uri
         )
+        if not new:
+            # Nothing in it can ever be searched -- a scanned PDF with no text layer is the real
+            # case -- so it is not "indexed", and counting it made the summary a lie. Its old
+            # chunks still go, because they describe text the file no longer has. Not recorded,
+            # so the next refresh looks again, which costs one extraction.
+            self._index.delete_document(doc_id)
+            skipped.append(
+                (raw.uri, "no text could be extracted from it, so there is nothing to search")
+            )
+            return None
         # The two orderings the module docstring explains. Neither is an accident.
         self._index.delete_document(doc_id)
         self._index.upsert_chunks(new)
