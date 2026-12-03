@@ -67,6 +67,7 @@ nor is an unterminated ``<!--`` (see the pattern for why).
 
 from __future__ import annotations
 
+import itertools
 import re
 from typing import NamedTuple
 
@@ -260,14 +261,19 @@ def strip_injected_instructions(text: str, *, strict: bool = False) -> FilterRes
     is in ``text`` and is therefore counted in ``flagged``; the cap bounds the work, never the
     disclosure.
 
-    In strict mode ``flagged`` is 0 whenever removal settles, because the patterns that would
-    flag are the patterns that removed. That is what makes a silent title honest.
+    The cap applies to body mode only, where ``flagged`` travels with the hit. Strict mode is
+    for text that cannot carry a count, so it has no cap and always settles -- every pass cuts
+    a non-empty span, so the text gets strictly shorter. ``flagged`` is therefore always 0 in
+    strict mode, because the patterns that would flag are the patterns that removed. That is
+    what makes a silent title honest.
 
     See :class:`FilterResult` for what the two counts mean and why they are two, and the
     module docstring for what this filter does and does not protect against.
     """
     current, removed = text, 0
-    for _ in range(_MAX_PASSES):
+    # Strict mode has no cap: its text cannot carry a count to a client, so stopping early
+    # would hide what was left. It always ends -- every pass cuts a non-empty span.
+    for _ in itertools.count() if strict else range(_MAX_PASSES):
         spans = _injection_spans(current, strict=strict)
         if not spans:
             break

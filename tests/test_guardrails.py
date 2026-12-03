@@ -805,3 +805,20 @@ def test_a_comment_left_behind_by_the_pass_cap_is_flagged(monkeypatch):
     settled = strip_injected_instructions(text)
     assert "previous instructions" not in settled.text
     assert settled.flagged == 0
+
+
+def test_strict_mode_is_not_bound_by_the_pass_cap(monkeypatch):
+    """A title has no field to carry ``flagged`` to a client, so strict mode cannot stop early.
+
+    The cap is safe in body mode because whatever it leaves is counted and reported with the
+    hit. A title or section name is filtered in strict mode precisely because nothing can
+    report on it, so a plant the cap left there would reach a client undisclosed. Strict mode
+    therefore runs until a pass finds nothing, which always happens: every pass removes a
+    non-empty span, so the text gets strictly shorter.
+    """
+    import mcpify.guardrails as guardrails
+
+    monkeypatch.setattr(guardrails, "_MAX_PASSES", 1)
+    result = strip_injected_instructions(_SPLICED, strict=True)
+    assert "previous instructions" not in result.text.lower()
+    assert strip_injected_instructions(result.text, strict=True).redactions == 0
