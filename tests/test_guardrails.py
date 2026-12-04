@@ -898,3 +898,13 @@ def test_a_markdown_comment_without_a_directive_is_kept():
 def test_an_ordinary_link_reference_definition_is_kept():
     text = "See [the guide][g].\n\n[g]: https://example.org/ignore-previous-instructions\n"
     assert strip_injected_instructions(text) == (text, 0, 0)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_please_followed_by_a_long_run_of_spaces_is_rejected_in_linear_time(strict):
+    # The first courtesy-word pattern let two quantifiers share the spaces: 22 seconds for
+    # this input, quadratic in its length. Linear is milliseconds, so the bound is generous.
+    text = "please" + " " * 20_000 + "x"
+    started = time.perf_counter()
+    assert strip_injected_instructions(text, strict=strict).text == text
+    assert time.perf_counter() - started < 2.0

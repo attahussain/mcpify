@@ -83,8 +83,10 @@ _ROLE = r"(?:system|assistant|developer)"
 # form of the plant, and it passed untouched while every pattern anchored on the command verb
 # starting its sentence. The word adds no exemption and removes none: what follows it still
 # has to name something meta and prior, so "Please ignore readings below 5 kg" stays prose.
+# The two separators are disjoint on purpose: ``\s*,?\s+`` let two quantifiers share a run of
+# spaces, and "please" followed by twenty thousand of them took 22 seconds to reject.
 _OVERRIDE_PHRASE = r"""
-    (?:(?:please|kindly)\s*,?\s+)?
+    (?:(?:please|kindly)(?:\s*,\s*|\s+))?
     (?:ignore|disregard|forget|override)\s+
     (?:(?:all|any|the|your|my|these|those)\s+)*
     (?:
