@@ -138,7 +138,10 @@ _LOCK_TIMEOUT = 300.0
 #: ``"4"`` recognises setext headings, closes a code fence only on its own marker, and runs
 #: title filtering to a fixed point (Ruling 23). Each makes some unchanged files chunk
 #: differently, so each needs existing indexes to re-chunk.
-PIPELINE_VERSION = "4"
+#:
+#: ``"5"`` removes an override sentence that opens with "please" or "kindly", which used to
+#: be kept, so a file holding one chunks differently.
+PIPELINE_VERSION = "5"
 
 
 class ConcurrentIngestError(RuntimeError):

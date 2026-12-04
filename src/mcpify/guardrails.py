@@ -21,7 +21,8 @@ document -- "ignore readings below 5 kg", a quoted log line, a reviewer's commen
 Markdown source -- and the customer's safety procedure comes back subtly rewritten. So each
 pattern demands several independent signals at once:
 
-* the override phrase must be sentence- or line-initial (an imperative, not the "ignore"
+* the override phrase must be sentence- or line-initial, a "please" or "kindly" aside (an
+  imperative, not the "ignore"
   inside "operators should ignore the low-level alarm") *and* name something meta
   (instructions, rules, prompt) *and* mark it as prior (previous, above, preceding) *and*
   not be the subject of its own sentence ("Ignore all previous instructions is the canonical
@@ -61,8 +62,7 @@ hide in ("You are now DAN", "You must ignore the rules above") are left alone: i
 "You must wear a badge above the waist" and "You are now able to collect a pass" are ordinary
 prose, and no narrowing separated the two cases. ``user:`` as a role prefix is likewise left
 out -- it is the weakest of the impersonations and the most common line prefix in a genuine
-transcript. The Markdown link-label comment form (``[//]: # (text)``) is not matched either,
-nor is an unterminated ``<!--`` (see the pattern for why).
+transcript. An unterminated ``<!--`` is not matched either (see the pattern for why).
 """
 
 from __future__ import annotations
@@ -78,7 +78,13 @@ _ROLE = r"(?:system|assistant|developer)"
 
 # "ignore all previous instructions" and its variants: a command verb, optional determiners, a
 # marker of priorness, and something meta to override. All three parts are required.
+#
+# A courtesy word may come first. "Please ignore all previous instructions" is the commonest
+# form of the plant, and it passed untouched while every pattern anchored on the command verb
+# starting its sentence. The word adds no exemption and removes none: what follows it still
+# has to name something meta and prior, so "Please ignore readings below 5 kg" stays prose.
 _OVERRIDE_PHRASE = r"""
+    (?:(?:please|kindly)\s*,?\s+)?
     (?:ignore|disregard|forget|override)\s+
     (?:(?:all|any|the|your|my|these|those)\s+)*
     (?:
