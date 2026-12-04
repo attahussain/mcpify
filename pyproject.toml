@@ -7,6 +7,7 @@ name = "mcpify"
 version = "0.1.0"
 description = "Turn a document source into an MCP server."
 requires-python = ">=3.11"
+license = "MIT"
 dependencies = [
     # One ingest at a time per data directory (see mcpify.ingest). An OS file lock
     # rather than a flag in the registry, because the processes to exclude are other

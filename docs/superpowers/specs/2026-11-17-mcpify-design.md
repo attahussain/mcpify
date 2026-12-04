@@ -2,7 +2,6 @@
 
 **Date:** 2026-11-17
 **Status:** design, awaiting approval
-**Author:** Atta Hussain (with Claude)
 
 > `mcpify` is a working name. Rename freely; nothing in this design depends on it.
 
@@ -307,7 +306,7 @@ scheduler, UI wizard and MCP surface need no changes.
 ## Calls made during builder review
 
 A reviewer read this document as a builder would and found eleven places needing a decision.
-These were settled by the author's agent, not by Atta, and are listed here so they can be
+These were settled by the author's agent, not by the owner, and are listed here so they can be
 checked:
 
 1. **Token scoping** — per-source, not all-or-nothing. Retrofitting authz later is expensive and
@@ -328,7 +327,7 @@ checked:
 11. **Benchmark target** is beating both single-method baselines on top-1; runs in CI without
     gating it.
 
-Plus one decision following from Atta's answer on tenant access: **a local-folder connector is
+Plus one decision following from the owner's answer on tenant access: **a local-folder connector is
 added to v1**, and **SharePoint ships verified against Graph's published contract and a
 simulator only**, stated as such in the README.
 
