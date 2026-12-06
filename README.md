@@ -2,6 +2,7 @@
      access to it, including anyone reading the README on a fork or a mirror. That is
      GitHub's behaviour for a private repository's badge and not a failing build. -->
 [![CI](https://github.com/attahussain/mcpify/actions/workflows/ci.yml/badge.svg)](https://github.com/attahussain/mcpify/actions/workflows/ci.yml)
+[![Buy me a coffee on Ko-fi](https://img.shields.io/badge/Ko--fi-Buy%20me%20a%20coffee-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/attahussain)
 
 # mcpify
 
@@ -564,3 +565,11 @@ and is not a failure.
   suite, has been exercised on one Windows machine running Python 3.12.10. CI covers Ubuntu
   and Windows on 3.11 and 3.12, but the matrix has not yet run against the most recent work,
   so "works on Linux" is a configuration rather than an observation.
+
+## Support
+
+mcpify is free and open source under the MIT licence. If it saves you time, you can
+[buy me a coffee on Ko-fi](https://ko-fi.com/attahussain) — it helps keep the next connectors
+coming.
+
+[![Buy me a coffee on Ko-fi](https://img.shields.io/badge/Ko--fi-Buy%20me%20a%20coffee-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/attahussain)
